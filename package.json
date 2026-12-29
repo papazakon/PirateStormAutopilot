@@ -1,8 +1,8 @@
 {
-  "version": "2026.12.29.3",
+  "version": "2026.12.29.4",
   "file": "PirateStormAutopilot-Windows.zip",
-  "sha256": "f7a088d843e6aec382c9022c6d4fe16ce40211721f29c496aac3022bd49e5c36",
-  "size": 79013754,
+  "sha256": "8827a40477a479b9653734919161c9c2cd7078fa59f50bd04cfa6638d50147be",
+  "size": 79016010,
   "contents": [
     "PirateStormAutopilot.exe",
     "runtime/"
