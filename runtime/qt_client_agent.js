@@ -11,6 +11,12 @@ const allWidgets = new NativeFunction(
 const inherits = new NativeFunction(
   core.getExportByName('?inherits@QObject@@QEBA_NPEBD@Z'),
   'bool', ['pointer', 'pointer']);
+let widgetVisible = null;
+try {
+  widgetVisible = new NativeFunction(
+    widgets.getExportByName('?isVisible@QWidget@@QEBA_NXZ'),
+    'bool', ['pointer']);
+} catch (_) {}
 const eventCtor = new NativeFunction(
   core.getExportByName('??0QEvent@@QEAA@W4Type@0@@Z'),
   'void', ['pointer', 'int']);
@@ -55,12 +61,16 @@ function findWebViews() {
   const end = data.add(12).readU32();
   const className = Memory.allocUtf8String('QWebEngineView');
   const found = [];
+  const visible = [];
   for (let index = begin; index < end; index++) {
     const widget = data.add(16 + index * Process.pointerSize).readPointer();
-    if (!widget.isNull() && inherits(widget, className)) found.push(widget);
+    if (!widget.isNull() && inherits(widget, className)) {
+      found.push(widget);
+      if (widgetVisible === null || widgetVisible(widget)) visible.push(widget);
+    }
   }
   if (found.length === 0) throw new Error('QWebEngineView not found');
-  return found;
+  return visible.length ? visible : found;
 }
 
 function readTitle(view) {
