@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "groups": [
+    {
+      "name": "Группа 1",
+      "bind": "mouse:x2",
+      "actions": [
+        {
+          "type": "order",
+          "id": 5
+        },
+        {
+          "type": "order",
+          "id": 6
+        },
+        {
+          "type": "order",
+          "id": 8
+        },
+        {
+          "type": "order",
+          "id": 9
+        }
+      ],
+      "activation": "toggle",
+      "mode": "aggressive",
+      "skip_active": true,
+      "threshold": 20,
+      "safe_gap_ms": 850,
+      "burst_center_ms": 800,
+      "burst_step_ms": 5,
+      "burst_side_count": 2
+    },
+    {
+      "name": "Постоянные эффекты",
+      "bind": "",
+      "actions": [
+        {"type": "item", "id": 2},
+        {"type": "item", "id": 49},
+        {"type": "item", "id": 58}
+      ],
+      "activation": "toggle",
+      "auto_start": true,
+      "mode": "safe",
+      "skip_active": true,
+      "threshold": 20,
+      "safe_gap_ms": 850,
+      "burst_center_ms": 800,
+      "burst_step_ms": 10,
+      "burst_side_count": 2
+    }
+  ]
+}

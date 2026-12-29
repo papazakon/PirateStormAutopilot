@@ -1,0 +1,7 @@
+/runtime/** -text
+/runtime/frida/_frida.pyd filter=lfs diff=lfs merge=lfs -text
+/PirateStormAutopilot.exe -text
+/.gitattributes export-ignore
+/README.md export-ignore
+/update.json export-ignore
+/package.json export-ignore
