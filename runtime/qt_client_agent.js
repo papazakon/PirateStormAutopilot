@@ -40,6 +40,11 @@ const runJavaScript = new NativeFunction(
   'void', ['pointer', 'pointer']);
 const eventAddress = web.getExportByName(
   '?event@QWebEngineView@@MEAA_NPEAVQEvent@@@Z');
+let pageTitleChangedAddress = null;
+try {
+  pageTitleChangedAddress = web.getExportByName(
+    '?titleChanged@QWebEnginePage@@QEAAXAEBVQString@@@Z');
+} catch (_) {}
 
 function findWebViews() {
   const result = Memory.alloc(16);
@@ -74,28 +79,57 @@ function readTitle(view) {
   }
 }
 
+function readQString(value) {
+  const bytes = Memory.alloc(16);
+  bytes.writeByteArray(new Uint8Array(16));
+  qstringToUtf8(value, bytes);
+  try {
+    const data = qbytearrayData(bytes);
+    return data.isNull() ? '' : data.readUtf8String();
+  } finally {
+    qbytearrayDtor(bytes);
+  }
+}
+
+function finishResult(request, value) {
+  if (pending !== request || !value.startsWith(request.marker)) return false;
+  const result = value.slice(request.marker.length);
+  pending = null;
+  if (result.startsWith('ERROR:')) {
+    send({kind: 'error', requestId: request.id, error: result.slice(6)});
+  } else {
+    send({kind: 'executed', requestId: request.id, result: result,
+          views: request.views.length});
+  }
+  return true;
+}
+
 function pollResult(request, attempt) {
   if (pending !== request) return;
   for (const view of request.pointers) {
     const title = readTitle(view);
-    if (!title.startsWith(request.marker)) continue;
-    const result = title.slice(request.marker.length);
-    pending = null;
-    if (result.startsWith('ERROR:')) {
-      send({kind: 'error', requestId: request.id, error: result.slice(6)});
-    } else {
-      send({kind: 'executed', requestId: request.id, result: result,
-            views: request.views.length});
-    }
-    return;
+    if (finishResult(request, title)) return;
   }
   if (attempt >= 100) {
     pending = null;
     send({kind: 'error', requestId: request.id,
-          error: 'JavaScript result timeout'});
+          error: 'JavaScript result timeout|views=' + request.views.length +
+            '|runs=' + request.successes +
+            '|title_events=' + request.titleEvents});
     return;
   }
   setTimeout(() => pollResult(request, attempt + 1), 20);
+}
+
+if (pageTitleChangedAddress !== null) {
+  Interceptor.attach(pageTitleChangedAddress, {
+    onEnter(args) {
+      const request = pending;
+      if (request === null) return;
+      request.titleEvents += 1;
+      try { finishResult(request, readQString(args[1])); } catch (_) {}
+    }
+  });
 }
 
 Interceptor.attach(eventAddress, {
@@ -156,7 +190,7 @@ rpc.exports = {
                marker: `__PSRPC_${Number(requestId)}_${Date.now()}__`,
                pointers: views,
                views: views.map(view => view.toString()), done: new Set(),
-               successes: 0, errors: []};
+               successes: 0, titleEvents: 0, errors: []};
     for (const view of views) {
       const event = malloc(64);
       if (event.isNull()) throw new Error('QEvent allocation failed');
