@@ -1,0 +1,10 @@
+{
+  "version": "2026.12.29.2",
+  "file": "PirateStormAutopilot-Windows.zip",
+  "sha256": "357611558097697ea9401e1c3f88dd0531056fb14b4bc95efe86553fd967dd39",
+  "size": 79006140,
+  "contents": [
+    "PirateStormAutopilot.exe",
+    "runtime/"
+  ]
+}
