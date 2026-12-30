@@ -5,6 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from arena import Arena
+from arena_series import new_arena_profile
 from server import GameSession, make_game_frame, take_frame
 
 
@@ -103,7 +104,148 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.a.enabled)
         self.assertEqual(len(self.out), 1)
 
+    async def test_shield_one_immediate_retry_only_on_refusal(self):
+        self.s.automation = SimpleNamespace(groups=SimpleNamespace(inventory={46:{'qty':438}}),
+                                            observe=lambda *args,**kw:None)
+        data=dict(enabled=True,revision=1,kind='item',id=46,players_only=False,retries=1)
+        self.a.configure(data)
+        now=time.monotonic()
+        refusal=(1131,struct.pack('>hB',46,0))
+        success=(1133,struct.pack('>hi',46,437))
+        await self.a.react_locked(self.s,[hit(99)],now)
+        await self.a.react_locked(self.s,[hit(99),(1131,struct.pack('>hB',7,0))],now+.001)
+        self.assertEqual(len(self.out),1)
+        await self.a.react_locked(self.s,[refusal,refusal],now+.002)
+        self.assertEqual(len(self.out),2)
+        self.assertEqual(self.out[0],self.out[1])
+        await self.a.react_locked(self.s,[refusal],now+.004)
+        self.assertEqual((self.a.result,self.a.reason,self.a.enabled),('refused',0,False))
+        self.assertEqual(len(self.out),2)
+        self.a.configure(dict(data,revision=2))
+        await self.a.react_locked(self.s,[hit(99)],now+.005)
+        await self.a.react_locked(self.s,[success,refusal],now+.006)
+        self.assertEqual(len(self.out),3)
+        self.assertEqual((self.a.result,self.a.enabled),('accepted',False))
+
+    async def test_delay_cancel_harbor_and_silence(self):
+        data=dict(enabled=True,revision=1,kind='order',id=5,players_only=False,retries=2,delay_ms=15)
+        self.a.configure(data)
+        await self.a.react_locked(self.s,[hit(99)],time.monotonic())
+        self.assertEqual(self.a.result,'waiting')
+        self.a.configure(dict(data,revision=2,enabled=False))
+        await asyncio.sleep(.035)
+        self.assertFalse(self.out)
+        self.a.configure(dict(data,revision=3))
+        await self.a.react_locked(self.s,[hit(99)],time.monotonic())
+        await self.a.react_locked(self.s,[(1107,b'')],time.monotonic())
+        await asyncio.sleep(.035)
+        self.assertFalse(self.out)
+        self.a.configure(dict(data,revision=4))
+        await self.a.react_locked(self.s,[hit(99),hit(98)],time.monotonic())
+        self.assertFalse(self.out)
+        await asyncio.sleep(.045)
+        self.assertEqual(len(self.out),1)
+        await self.a.react_locked(self.s,[],time.monotonic()+4)
+        self.assertEqual(self.a.result,'timeout')
+        self.assertFalse(self.a.enabled)
+        self.assertEqual(len(self.out),1)
+
+    async def test_order_retries_no_delay_and_no_retry_on_accept(self):
+        self.a.configure(dict(enabled=True,revision=1,kind='order',id=5,players_only=False,retries=2))
+        now=time.monotonic()
+        await self.a.react_locked(self.s,[hit(99)],now)
+        for i,reason in enumerate((17,17,0,17),1):
+            await self.a.react_locked(self.s,[(1580,struct.pack('>iB',5,reason))],now+i*.001)
+            self.assertEqual(len(self.out),min(i+1,3))
+        self.assertEqual(self.a.result,'accepted')
+        self.assertFalse(self.a.enabled)
+
+    async def test_parallel_use_does_not_retry_an_ambiguous_refusal(self):
+        self.a.configure(dict(enabled=True,revision=1,kind='item',id=46,players_only=False,retries=1))
+        now=time.monotonic()
+        await self.a.react_locked(self.s,[hit(99)],now)
+        await self.s._inject_locked([(1130,struct.pack('>h',46))],'group')
+        await self.a.react_locked(self.s,[(1131,struct.pack('>hB',46,0))],now+.001)
+        self.assertEqual(len(self.out),2)
+        self.assertEqual(self.a.result,'cancelled')
+
     def test_bad_action(self):
         with self.assertRaises(ValueError):
             self.a.configure(dict(enabled=True,revision=1,kind='item',id=99999))
         self.assertFalse(self.a.enabled)
+
+    def series_config(self, **changes):
+        profile = new_arena_profile()
+        profile.update(changes)
+        return dict(enabled=True, revision=1, kind='item', id=46,
+                    players_only=False, series_profile=profile)
+
+    async def test_series_timeline_uses_confirmed_hits(self):
+        groups = SimpleNamespace(inventory={46:{'qty':10},59:{'qty':20},82:{'qty':30}},
+                                 item_global_until=0,server_global_until=0)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        self.a.configure(self.series_config())
+        t=time.monotonic()
+        await self.a.react_locked(self.s,[hit(42)],t)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',46)))
+        await self.a.react_locked(self.s,[(1133,struct.pack('>hi',46,9))],t+.01)
+        await self.a.react_locked(self.s,[],t+.799)
+        self.assertEqual(len(self.out),1)
+        await self.a.react_locked(self.s,[],t+.8)
+        self.assertIn((1130,struct.pack('>h',59)),self.out)
+        groups.inventory[59]['qty']=19
+        await self.a.react_locked(self.s,[(1133,struct.pack('>hi',59,19))],t+.805)
+        outgoing=(1025,struct.pack('>IIBhBiB',7,42,0,59,2,100,0))
+        await self.a.react_locked(self.s,[outgoing],t+.81)
+        before=sum(1 for row in self.out if row==(1130,struct.pack('>h',82)))
+        await self.a.react_locked(self.s,[],t+3.799)
+        self.assertEqual(sum(1 for row in self.out if row==(1130,struct.pack('>h',82))),before)
+        await self.a.react_locked(self.s,[],t+3.8)
+        self.assertIn((1130,struct.pack('>h',82)),self.out)
+
+    async def test_series_refusal_retries_same_step_after_800_ms(self):
+        groups = SimpleNamespace(inventory={46:{'qty':10},59:{'qty':20}},
+                                 item_global_until=0,server_global_until=0)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        self.a.configure(self.series_config())
+        t=time.monotonic()
+        await self.a.react_locked(self.s,[hit(42)],t)
+        await self.a.react_locked(self.s,[(1133,struct.pack('>hi',46,9))],t+.01)
+        await self.a.react_locked(self.s,[],t+.8)
+        await self.a.react_locked(self.s,[(1131,struct.pack('>hB',59,0))],t+.81)
+        count=len(self.out)
+        await self.a.react_locked(self.s,[],t+1.599)
+        self.assertEqual(len(self.out),count)
+        await self.a.react_locked(self.s,[],t+1.601)
+        self.assertEqual(sum(1 for row in self.out if row==(1130,struct.pack('>h',59))),2)
+
+    async def test_series_waits_for_both_target_protections(self):
+        groups = SimpleNamespace(inventory={46:{'qty':10},59:{'qty':20}},
+                                 item_global_until=0,server_global_until=0)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        self.a.configure(self.series_config())
+        t=time.monotonic()
+        await self.a.react_locked(self.s,[hit(42)],t)
+        await self.a.react_locked(self.s,[(1133,struct.pack('>hi',46,9)),
+                                          (1081,struct.pack('>IIh',42,1,0)),
+                                          (1081,struct.pack('>IIh',42,6,0))],t+.01)
+        await self.a.react_locked(self.s,[],t+.8)
+        self.assertEqual(len(self.out),1)
+        await self.a.react_locked(self.s,[(1082,struct.pack('>IB',42,1))],t+1.2)
+        self.assertEqual(len(self.out),1)
+        await self.a.react_locked(self.s,[(1082,struct.pack('>IB',42,6))],t+1.3)
+        self.assertIn((1130,struct.pack('>h',59)),self.out)
+
+    async def test_series_reservation_blocks_other_automation(self):
+        groups = SimpleNamespace(inventory={46:{'qty':10}},
+                                 item_global_until=0,server_global_until=0)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        relay = SimpleNamespace(event=lambda *a,**k:None)
+        self.s.relay = relay
+        self.a.configure(self.series_config(reserve=True))
+        t=time.monotonic()
+        await self.a.react_locked(self.s,[hit(42)],t)
+        await self.a.react_locked(self.s,[(1133,struct.pack('>hi',46,9))],t+.01)
+        result=await self.s._inject_locked([(1130,struct.pack('>h',2))],'group')
+        self.assertFalse(result['ok'])
+        self.assertEqual(len(self.out),1)

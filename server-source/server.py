@@ -23,10 +23,12 @@ from urllib.parse import urlsplit
 
 try:
     from .arena import Arena
+    from .item_details import ItemDetails
     from .finisher import FinisherMixin, Rule, ROCKET_IDS
     from .server_runtime import ServerAutomation, canonical_groups, timings
 except ImportError:  # Running as /opt/ps-game-relay/server.py.
     from arena import Arena
+    from item_details import ItemDetails
     from finisher import FinisherMixin, Rule, ROCKET_IDS
     from server_runtime import ServerAutomation, canonical_groups, timings
 
@@ -93,6 +95,7 @@ class GameSession(FinisherMixin):
         self.hp_seen = {}
         self.in_harbor = None
         self.arena = Arena()
+        self.details = ItemDetails()
         self.expiry_timer = None
         self.player_hp: int | None = None
         self.player_max_hp: int | None = None
@@ -163,6 +166,14 @@ class GameSession(FinisherMixin):
             seq = (seq + 1) & 65535
         if not frames:
             return {'ok': True, 'sent': 0}
+        if source != 'arena' and any(kind in (1130, 1579) for kind, _body in normalized):
+            if self.arena.reserved():
+                self.relay.event('arena_order_blocked', session=self.id,
+                                 uid=self.uid, source=source)
+                return {'ok': False, 'error': 'arena order reserve'}
+            if self.arena.awaiting is not None:
+                for kind, body in normalized:
+                    self.arena.other_send(self, kind, body)
         sent_at = time.time()
         write_mono = time.monotonic()
         self.up_writer.write(b''.join(frames))
@@ -214,7 +225,10 @@ class GameSession(FinisherMixin):
                     self.last_hp.clear()
                     self.hp_seen.clear()
                     self.in_harbor = None
+                    self.arena.close()
                     self.arena = Arena()
+                    self.details.close()
+                    self.details = ItemDetails()
                     self.player_hp = self.player_max_hp = None
                     self.seq_offset = 0
                     self.last_forwarded_seq = None
@@ -233,10 +247,19 @@ class GameSession(FinisherMixin):
                             self.rule.fired_target = None
                             self.relay.event('selection_changed', session=self.id,
                                              uid=self.uid, selected=self.selected)
+                    if msg_id in (1130, 1579) and self.arena.reserved():
+                        # The client sequence still advances, while the game
+                        # socket does not see this reserved command.
+                        self.seq_offset = (self.seq_offset - 1) & 65535
+                        self.relay.event('arena_order_blocked', session=self.id,
+                                         uid=self.uid, source='client', message_id=msg_id)
+                        continue
                     if self.seq_offset:
                         struct.pack_into('>H', frame, 4,
                                          (original_seq + self.seq_offset) & 65535)
                     write_mono = time.monotonic() if msg_id == 1070 else None
+                    if msg_id in (1130,1579):
+                        self.arena.other_send(self, msg_id, frame[15:])
                     self.up_writer.write(frame)
                     self.last_forwarded_seq = (original_seq + self.seq_offset) & 65535
                     self.bytes_up += len(frame)
@@ -283,6 +306,7 @@ class GameSession(FinisherMixin):
                     now = time.monotonic()
                     target_updated = update_world(self, records, now)
                     await self.arena.react_locked(self, records, now)
+                    self.details.observe(records)
                     if self.automation is not None:
                         for kind, body in records:
                             self.automation.observe('in', kind, body, 'server')
@@ -325,6 +349,8 @@ class GameSession(FinisherMixin):
             if self.upstream_attempted and not self.upstream_confirmed:
                 self.relay.record_upstream_failure(self.uid)
             self.closed = True
+            self.arena.close()
+            self.details.close()
             if self.expiry_timer:
                 self.expiry_timer.cancel()
             self._cancel_attack_pulse_locked()
@@ -567,7 +593,9 @@ class Relay:
                          'repair_active': False, 'repair_pending': False,
                          'repair_delay_ms': profile.get('repair_delay_ms', 1000),
                          'repair_one_shot': profile.get('repair_one_shot', False)})
-        runtime.update(state_revision=profile.get('state_revision', 0),
+        runtime.update(catalog_ready=bool(session.automation is not None and
+                                           getattr(session, 'automation_configured', False)),
+                       state_revision=profile.get('state_revision', 0),
                        group_hash=profile.get('group_hash', ''),
                        repair_revision=profile.get('repair_revision', 0),
                        repair_one_shot=runtime.get(
@@ -648,6 +676,12 @@ class Relay:
             writer.close()
 
     async def _request(self, method, path, body):
+        if method == 'POST' and path == '/v1/items/details':
+            data = json.loads(body)
+            if not isinstance(data, dict) or type(data.get('uid')) is not int:
+                raise ValueError('invalid item lookup')
+            session = self.find_uid(data['uid'])
+            return await session.details.lookup(session, data)
         if method == 'POST' and path == '/v1/arena/config':
             data = json.loads(body)
             session = self.find_uid(int(data['uid']))
@@ -655,7 +689,11 @@ class Relay:
                 if (session.closed or not session.automation_configured or
                         session.id != data['session'] or session.uid != int(data['uid'])):
                     return 409, {'error': 'game session changed'}
-                return 200, session.arena.configure(data)
+                state = session.arena.configure(data)
+                session.arena._log(session,'configured',enabled=state['enabled'],
+                                   delay_ms=session.arena.delay_ms,retries=session.arena.retries,
+                                   players_only=session.arena.players_only,single=session.arena.single)
+                return 200, state
         if method == 'POST' and path == '/v1/groups/catalog':
             session = self.find_uid(int(json.loads(body)['uid']))
             if not session.automation_configured or session.automation is None:
