@@ -1,0 +1,44 @@
+{
+  "version": "1.6.9-64.1",
+  "url": "https://github.com/papazakon/PirateStormAutopilot/releases/download/game-1.6.9/pirate.storm.zip",
+  "sha256": "440768a268ec3101b323189b143cd68ea6f4ab85f6d596844e6d2efcccfff9e2",
+  "size": 125683579,
+  "root": "pirate storm",
+  "files": [
+    {
+      "path": "Piratestorm.exe",
+      "size": 846848,
+      "sha256": "0b9eaeae75f8521caf3529e1c970f9d584f1235090e1d207db5b341ad18ca911"
+    },
+    {
+      "path": "Qt5Core.dll",
+      "size": 6031480,
+      "sha256": "60b21a618c7f4ee015b8060dd8a64e9fb39c5167ff369eba8aeaaa29290c3485"
+    },
+    {
+      "path": "Qt5Widgets.dll",
+      "size": 5518456,
+      "sha256": "54f56144d8e1199f548a2462519c1c2e42fb49faf15fba19c032284e82f1c883"
+    },
+    {
+      "path": "Qt5WebEngineCore.dll",
+      "size": 98282616,
+      "sha256": "d1e018f43131e93927f3b9e97964c80596444311a61ac48ab7ec8679554bceee"
+    },
+    {
+      "path": "Qt5WebEngineWidgets.dll",
+      "size": 254584,
+      "sha256": "bc28740a1720ec06703f735e18370c618bd2bfee06c048491498dd0a1179d90b"
+    },
+    {
+      "path": "QtWebEngineProcess.exe",
+      "size": 593528,
+      "sha256": "cb8778342fd21904256e20e3561888fd2c6d8cab49c310b335cacaf4ebf75d33"
+    },
+    {
+      "path": "resources/qtwebengine_resources.pak",
+      "size": 2879696,
+      "sha256": "393ec4f3fab8dfd2777cbbdb482333f2e4b74f0e8fbc9b006675252885cb6c9a"
+    }
+  ]
+}
