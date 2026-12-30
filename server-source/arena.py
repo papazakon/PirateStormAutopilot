@@ -416,8 +416,9 @@ class Arena:
                 due = self._ready_at(session, now, 1)
             elif missing or personal_at > due + .001:
                 reason = 'opening_unavailable'
-                due = max(now * 1000 + runner.profile['gap_ms'],
-                          self._ready_at(session, now, 1))
+                # The unavailable opening action does not start a new global
+                # gate. Use only the remembered deadline for the next step.
+                due = self._ready_at(session, now, 1)
             if reason:
                 actions.extend(runner.skip_opening(
                     now * 1000, due, reason, ammo=True))

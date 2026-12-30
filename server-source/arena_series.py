@@ -171,14 +171,15 @@ class ArenaSeries:
         if result == "refused" and self.index == 0 and self.profile["series"]:
             # A refused opening defence must not hold the blindness chain.
             # If another accepted action already owns the shared gate, use
-            # its authoritative deadline. Otherwise keep one conservative
-            # gate after the refused attempt before starting the next step.
+            # its authoritative deadline. The live caller always supplies
+            # that remembered window; the fallback is only for callers that
+            # have no live cooldown state.
             fallback = self.sent + self.profile["gap_ms"]
             known = (
                 ready_at
                 if type(ready_at) in (int, float)
                 and isfinite(ready_at)
-                and ready_at > now
+                and ready_at >= now
                 else fallback
             )
             self._next(max(now, known))

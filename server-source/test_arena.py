@@ -218,7 +218,7 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await self.a.react_locked(self.s,[],t+.101)
         self.assertIn((1130,struct.pack('>h',59)),self.out)
 
-    async def test_series_missing_opening_keeps_safe_800_ms_gate(self):
+    async def test_series_missing_opening_adds_no_new_gate(self):
         groups = SimpleNamespace(
             inventory={46:{'qty':0},59:{'qty':20}},
             item_global_until=0, server_global_until=0,
@@ -227,10 +227,21 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.a.configure(self.series_config())
         t=time.monotonic()
         await self.a.react_locked(self.s,[hit(42)],t)
+        self.assertIn((1130,struct.pack('>h',59)),self.out)
+
+    async def test_series_missing_opening_uses_remaining_global_gate(self):
+        t=time.monotonic()
+        groups = SimpleNamespace(
+            inventory={46:{'qty':0},59:{'qty':20}},
+            item_global_until=0, server_global_until=0,
+            item_accepted_mono=t-.4, accepted_global_send_mono=None)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        self.a.configure(self.series_config())
+        await self.a.react_locked(self.s,[hit(42)],t)
         self.assertFalse(self.out)
-        await self.a.react_locked(self.s,[],t+.799)
+        await self.a.react_locked(self.s,[],t+.399)
         self.assertFalse(self.out)
-        await self.a.react_locked(self.s,[],t+.801)
+        await self.a.react_locked(self.s,[],t+.401)
         self.assertIn((1130,struct.pack('>h',59)),self.out)
 
     async def test_series_refusal_retries_same_step_after_800_ms(self):
