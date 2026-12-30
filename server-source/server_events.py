@@ -85,7 +85,7 @@ def update_world(session, records, now):
             session.hp_seen.clear()
             session._cancel_attack_pulse_locked()
             if session.rule:
-                session.rule.target = session.rule.fired_target = None
+                session._retarget_finisher_locked(None)
         elif kind == 1015 and len(data) >= 10 and int.from_bytes(data[:4], 'big') == session.uid:
             session.in_harbor = False
         elif kind == 1014 and len(data) >= 4:
@@ -96,7 +96,7 @@ def update_world(session, records, now):
                 session.selected = None
                 session._cancel_attack_pulse_locked()
                 if session.rule:
-                    session.rule.target = session.rule.fired_target = None
+                    session._retarget_finisher_locked(None)
                 session.relay.event('selected_target_removed', session=session.id,
                                     uid=session.uid, target=removed)
         elif kind in HP_TYPES or kind == 0:

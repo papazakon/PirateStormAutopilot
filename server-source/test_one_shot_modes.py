@@ -6,7 +6,7 @@ from server_events import update_world
 import unittest
 from types import SimpleNamespace
 
-from server import GameSession, Rule
+from server import GameSession, Rule, take_frame
 from server_runtime import ServerAutomation
 
 
@@ -50,6 +50,11 @@ class OneShotFinisherTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(session.rule)
         self.assertEqual(session.finisher_fire_revision, 0)
+        pending = bytearray(session.up_writer.blocks[0])
+        message_ids = []
+        while frame := take_frame(pending):
+            message_ids.append(int.from_bytes(frame[13:15], 'big'))
+        self.assertEqual(message_ids, [1023])
         await session._maybe_fire_locked(42, 500)
         session.confirm_attack(43, time.monotonic())
         self.assertEqual(session.finisher_fire_revision, 0)
@@ -61,6 +66,69 @@ class OneShotFinisherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session.up_writer.blocks), 1)
         self.assertIn('finisher_one_shot_completed',
                       [kind for kind, _fields in relay.events])
+
+    async def test_finisher_sends_attack_before_selected_rocket(self):
+        relay = FakeRelay()
+        session = GameSession(relay, 'test', None, None)
+        session.uid = 7
+        session.in_harbor = False
+        session.selected = 42
+        session.last_hp[42] = 500
+        session.up_writer = FakeWriter()
+        session.last_forwarded_seq = 10
+        session.rule = Rule(42, 1000, None, rocket_id=59, one_shot=True)
+
+        await session._maybe_fire_locked(42, 500)
+
+        pending = bytearray(session.up_writer.blocks[0])
+        message_ids = []
+        while frame := take_frame(pending):
+            message_ids.append(int.from_bytes(frame[13:15], 'big'))
+        self.assertEqual(message_ids, [1023, 1130])
+
+    async def test_selection_change_drops_stale_pending_and_fires_new_target(self):
+        relay = FakeRelay()
+        session = GameSession(relay, 'test', None, None)
+        session.uid = 7
+        session.in_harbor = False
+        session.selected = 42
+        session.last_hp.update({42: 500, 43: 400})
+        session.up_writer = FakeWriter()
+        session.last_forwarded_seq = 10
+        session.rule = Rule(42, 1000, None, one_shot=True)
+
+        await session._maybe_fire_locked(42, 500)
+        self.assertEqual(session.rule.pending_target, 42)
+
+        session.selected = 43
+        session._retarget_finisher_locked(43)
+        await session._maybe_fire_locked(43, 400)
+
+        self.assertEqual(session.rule.target, 43)
+        self.assertEqual(session.rule.pending_target, 43)
+        self.assertEqual(len(session.up_writer.blocks), 2)
+        session.confirm_attack(42, time.monotonic())
+        self.assertIsNotNone(session.rule)
+        session.confirm_attack(43, time.monotonic())
+        self.assertIsNone(session.rule)
+
+    async def test_late_authoritative_confirmation_completes_current_target(self):
+        relay = FakeRelay()
+        session = GameSession(relay, 'test', None, None)
+        session.uid = 7
+        session.in_harbor = False
+        session.selected = 42
+        session.last_hp[42] = 500
+        session.up_writer = FakeWriter()
+        session.last_forwarded_seq = 10
+        session.rule = Rule(42, 1000, None, one_shot=True)
+
+        await session._maybe_fire_locked(42, 500)
+        session.rule.pending_since -= 30
+        session.confirm_attack(42, time.monotonic())
+
+        self.assertIsNone(session.rule)
+        self.assertEqual(session.finisher_fire_revision, 1)
 
 
 class FakeRepair:

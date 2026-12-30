@@ -8,9 +8,6 @@ from dataclasses import dataclass
 ROCKET_IDS = frozenset((7, 8, 10, 23, 36, 38, 43, 45, 53, 55, 59, 66,
                         68, 69, 71, 74, 82, 89, 90, 91, 93, 99, 107, 108, 112))
 
-CONFIRM_WINDOW = 3.0
-
-
 @dataclass
 class Rule:
     target: int | None
@@ -32,7 +29,18 @@ class FinisherMixin:
 
     @property
     def finisher_unconfirmed(self):
-        return self.finisher_pending and time.monotonic() - self.rule.pending_since > CONFIRM_WINDOW
+        return False
+
+    def _retarget_finisher_locked(self, target):
+        """Move an armed rule to the current selection without a stale-shot gate."""
+        self._cancel_attack_pulse_locked()
+        rule = self.rule
+        if rule is None:
+            return
+        rule.target = target
+        rule.fired_target = None
+        rule.pending_target = None
+        rule.pending_since = 0.0
 
     def _expire(self, rule):
         if self.rule is rule and rule.expires is not None:
@@ -50,8 +58,6 @@ class FinisherMixin:
             return
         if rule.expires is not None and now >= rule.expires:
             self._expire(rule)
-            return
-        if not 0 <= now - rule.pending_since <= CONFIRM_WINDOW:
             return
         self.finisher_fire_revision += 1
         self.last_finisher_fired_at = time.time()

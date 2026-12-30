@@ -242,9 +242,7 @@ class GameSession(FinisherMixin):
                         previous = self.selected
                         self.selected = target if target > 0 else None
                         if self.rule and previous != self.selected:
-                            self._cancel_attack_pulse_locked()
-                            self.rule.target = self.selected
-                            self.rule.fired_target = None
+                            self._retarget_finisher_locked(self.selected)
                             self.relay.event('selection_changed', session=self.id,
                                              uid=self.uid, selected=self.selected)
                     if msg_id in (1130, 1579) and self.arena.reserved():
