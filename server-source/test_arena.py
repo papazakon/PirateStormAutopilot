@@ -80,7 +80,30 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await self.a.react_locked(s,[hit(18)],time.monotonic())
         self.assertEqual(len(self.out), 3)
 
+    async def test_plain_item_no_selection_no_retry(self):
+        self.s.selected = 55
+        self.a.configure(dict(enabled=True, revision=1, kind='item', id=2,
+                              single=False, players_only=False))
+        now = time.monotonic()
+        await self.a.react_locked(self.s, [hit(99)], now)
+        await self.a.react_locked(self.s, [(1131, struct.pack('>hB', 2, 0))], now+.05)
+        self.assertEqual(self.a.result, 'refused')
+        await self.a.react_locked(self.s, [hit(99)], now+1)
+        self.assertEqual(self.out, [(1130, b'\x00\x02')])
+        await self.a.react_locked(self.s, [hit(99)], now+7)
+        self.assertEqual(len(self.out), 2)
+
+    async def test_order_refusal_does_not_repeat(self):
+        self.a.configure(dict(enabled=True,revision=1,kind='order',id=5,players_only=False))
+        now = time.monotonic()
+        await self.a.react_locked(self.s, [hit(99)], now)
+        await self.a.react_locked(self.s, [(1580, struct.pack('>iB',5,17))],now+.05)
+        await self.a.react_locked(self.s, [hit(99)],now+8)
+        self.assertEqual(self.a.result, 'refused')
+        self.assertFalse(self.a.enabled)
+        self.assertEqual(len(self.out), 1)
+
     def test_bad_action(self):
         with self.assertRaises(ValueError):
-            self.a.configure(dict(enabled=True,revision=1,kind='item',id=2))
+            self.a.configure(dict(enabled=True,revision=1,kind='item',id=99999))
         self.assertFalse(self.a.enabled)

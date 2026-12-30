@@ -88,6 +88,7 @@ class GroupController:
         self.keeper = keeper
         self.groups = []
         self.inventory = {}
+        self.catalog_revision = 0
         self.unknown_retry_at = {}
         self.repeat_blocked_until = {}
         self.orders = {}
@@ -219,6 +220,8 @@ class GroupController:
         if changes and self.armed_indices:
             self.repeat_signal.set()
         for kind, data in changes:
+            if kind in ('orders', 'inventory_snapshot', 'item_info', 'item_amount'):
+                self.catalog_revision += 1
             if kind == 'inventory_snapshot':
                 for ident, old in self.inventory.items():
                     if ident not in data:

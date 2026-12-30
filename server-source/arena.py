@@ -4,10 +4,10 @@ import time
 
 if __package__:
     from .finisher import ROCKET_IDS
-    from .group_controller import ORDER_NEEDS_TARGET, ORDER_NAMES
+    from .group_controller import ORDER_NEEDS_TARGET, ORDER_NAMES, ITEM_IDS
 else:
     from finisher import ROCKET_IDS
-    from group_controller import ORDER_NEEDS_TARGET, ORDER_NAMES
+    from group_controller import ORDER_NEEDS_TARGET, ORDER_NAMES, ITEM_IDS
 
 
 class Arena:
@@ -28,7 +28,7 @@ class Arena:
             return self.status()
         kind, ident = data['kind'], int(data['id'])
         if not ((kind == 'order' and ident in ORDER_NAMES) or
-                (kind == 'item' and ident in ROCKET_IDS)):
+                (kind == 'item' and ident in ITEM_IDS)):
             raise ValueError('invalid arena action')
         self.action = kind, ident
         self.enabled = data['enabled'] is True
@@ -83,7 +83,7 @@ class Arena:
         if not source or session.in_harbor is not False or session.player_hp == 0:
             return
         kind, ident = self.action
-        targeted = kind == 'item' or ident in ORDER_NEEDS_TARGET
+        targeted = ident in (ROCKET_IDS if kind == 'item' else ORDER_NEEDS_TARGET)
         if targeted and session.last_hp.get(source) == 0:
             return
         action = ((1579, struct.pack('>i', ident)) if kind == 'order'

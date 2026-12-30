@@ -163,7 +163,10 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         prefix = struct.pack('>HHhiH', 1, 1059, 1, 10, 0)
         a.observe('in', 1061, prefix + b'\x00\x02' + item(2, 7) + item(49, 2))
         self.assertEqual(a.catalog()['items'], {2: 7, 49: 2})
+        rev = a.catalog()['revision']
+        self.assertEqual(a.status()['catalog_revision'], rev)
         a.observe('in', 1133, struct.pack('>hi', 2, 5))
+        self.assertGreater(a.catalog()['revision'], rev)
         self.assertEqual(a.catalog()['items'][2], 5)
         a.observe('in', 1061, prefix + b'\x00\x01' + item(2, 8))
         self.assertEqual(a.catalog()['items'], {2: 8, 49: 0})

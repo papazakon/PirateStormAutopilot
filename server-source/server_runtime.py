@@ -226,6 +226,7 @@ class ServerAutomation:
         with self.keeper.lock:
             return {
                 'uid': self.session.uid,
+                'revision': self.groups.catalog_revision,
                 'orders': {i: row['unlocked'] for i, row in self.groups.orders.items()
                            if 'unlocked' in row},
                 'items': {i: row['qty'] for i, row in self.groups.inventory.items()
@@ -239,6 +240,7 @@ class ServerAutomation:
                 'armed': sorted(self.groups.armed_indices),
                 'busy': self.groups.busy,
                 'busy_name': self.groups.busy_name,
+                'catalog_revision': self.groups.catalog_revision,
                 'history': list(self.keeper.history[-5:]),
                 'player_hp': self.session.player_hp,
                 'player_max_hp': self.session.player_max_hp,
