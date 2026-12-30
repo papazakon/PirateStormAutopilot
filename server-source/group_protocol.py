@@ -72,6 +72,31 @@ def _orders(raw, at):
     return orders, at
 
 
+def ammunition_items(body, item_ids):
+    """1061 carries three counted lists: cannonballs, harpoons, consumables."""
+    at = 0
+    result = {}
+    try:
+        for expected, size in ((1059, 8), (1060, 8), (1132, 14)):
+            count, = struct.unpack_from('>H', body, at)
+            at += 2
+            if at + count * size > len(body):
+                return None
+            for _ in range(count):
+                if struct.unpack_from('>H', body, at)[0] != expected:
+                    return None
+                if expected == 1132:
+                    item, level, qty, cooldown, kind = struct.unpack_from('>hBiib', body, at+2)
+                    if qty < 0 or cooldown < 0:
+                        return None
+                    if item in item_ids:
+                        result[item] = {'id': item, 'qty': qty, 'cooldown': cooldown}
+                at += size
+    except struct.error:
+        return None
+    return result if at == len(body) else None
+
+
 def observations(event, item_ids):
     if event.get('dir') not in ('in', 'out'):
         return []
@@ -79,6 +104,10 @@ def observations(event, item_ids):
     if not raw:
         return []
     direction = event['dir']
+    if direction == 'in' and event.get('id') == 1061:
+        items = ammunition_items(raw[2:], item_ids)
+        if items is not None:
+            return [('inventory_snapshot', items)] + [('item_info', row) for row in items.values()]
     found = []
     at = 0
     while at + 2 <= len(raw):
@@ -136,7 +165,7 @@ def observations(event, item_ids):
         elif kind in (1586, 1587) and rest >= 4 and direction == 'in':
             ms = struct.unpack_from('>h', raw, at + 2)[0]
             if 0 <= ms <= 60000:
-                result = ('global_cooldown', {'ms': ms})
+                result = ('global_cooldown' if kind == 1586 else 'item_global_cooldown', {'ms': ms})
                 size = 4
         elif kind == 1131 and rest >= 5 and direction == 'in':
             item, reason = struct.unpack_from('>hB', raw, at + 2)

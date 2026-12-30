@@ -29,9 +29,6 @@ const qstringDtor = new NativeFunction(
   core.getExportByName('??1QString@@QEAA@XZ'), 'void', ['pointer']);
 const qbytearrayDtor = new NativeFunction(
   core.getExportByName('??1QByteArray@@QEAA@XZ'), 'void', ['pointer']);
-const viewTitle = new NativeFunction(
-  web.getExportByName('?title@QWebEngineView@@QEBA?AVQString@@XZ'),
-  'void', ['pointer', 'pointer']);
 const qstringToUtf8 = new NativeFunction(
   core.getExportByName('?toUtf8@QString@@QEBA?AVQByteArray@@XZ'),
   'void', ['pointer', 'pointer']);
@@ -46,11 +43,8 @@ const runJavaScript = new NativeFunction(
   'void', ['pointer', 'pointer']);
 const eventAddress = web.getExportByName(
   '?event@QWebEngineView@@MEAA_NPEAVQEvent@@@Z');
-let pageTitleChangedAddress = null;
-try {
-  pageTitleChangedAddress = web.getExportByName(
-    '?titleChanged@QWebEnginePage@@QEAAXAEBVQString@@@Z');
-} catch (_) {}
+const consoleAddress = web.getExportByName(
+  '?javaScriptConsoleMessage@QWebEnginePage@@MEAAXW4JavaScriptConsoleMessageLevel@1@AEBVQString@@H1@Z');
 
 function findWebViews() {
   const result = Memory.alloc(16);
@@ -71,22 +65,6 @@ function findWebViews() {
   }
   if (found.length === 0) throw new Error('QWebEngineView not found');
   return visible.length ? visible : found;
-}
-
-function readTitle(view) {
-  const stringValue = Memory.alloc(16);
-  stringValue.writeByteArray(new Uint8Array(16));
-  viewTitle(view, stringValue);
-  const bytes = Memory.alloc(16);
-  bytes.writeByteArray(new Uint8Array(16));
-  qstringToUtf8(stringValue, bytes);
-  try {
-    const data = qbytearrayData(bytes);
-    return data.isNull() ? '' : data.readUtf8String();
-  } finally {
-    qbytearrayDtor(bytes);
-    qstringDtor(stringValue);
-  }
 }
 
 function readQString(value) {
@@ -114,33 +92,23 @@ function finishResult(request, value) {
   return true;
 }
 
-function pollResult(request, attempt) {
-  if (pending !== request) return;
-  for (const view of request.pointers) {
-    const title = readTitle(view);
-    if (finishResult(request, title)) return;
-  }
-  if (attempt >= 100) {
+function waitForResult(request) {
+  setTimeout(() => {
+    if (pending !== request) return;
     pending = null;
     send({kind: 'error', requestId: request.id,
           error: 'JavaScript result timeout|views=' + request.views.length +
-            '|runs=' + request.successes +
-            '|title_events=' + request.titleEvents});
-    return;
-  }
-  setTimeout(() => pollResult(request, attempt + 1), 20);
+            '|runs=' + request.successes});
+  }, 2000);
 }
 
-if (pageTitleChangedAddress !== null) {
-  Interceptor.attach(pageTitleChangedAddress, {
-    onEnter(args) {
-      const request = pending;
-      if (request === null) return;
-      request.titleEvents += 1;
-      try { finishResult(request, readQString(args[1])); } catch (_) {}
-    }
-  });
-}
+Interceptor.attach(consoleAddress, {
+  onEnter(args) {
+    const request = pending;
+    if (request === null || !request.pages.has(args[0].toString())) return;
+    try { finishResult(request, readQString(args[2])); } catch (_) {}
+  }
+});
 
 Interceptor.attach(eventAddress, {
   onEnter(args) {
@@ -153,19 +121,17 @@ Interceptor.attach(eventAddress, {
     try {
       const page = viewPage(args[0]);
       if (page.isNull()) throw new Error('QWebEnginePage is null');
+      request.pages.add(page.toString());
       const expression = request.source.trim().replace(/;+\s*$/, '');
       const wrapped = `(() => {
         const marker = ${JSON.stringify(request.marker)};
-        const previousTitle = document.title;
+        const report = console.info.bind(console);
         try {
           const result = (${expression});
-          document.title = marker + String(result);
-        } catch (error) {
-          document.title = marker + 'ERROR:' + String(error);
+          report(marker + String(result));
+        } catch (_) {
+          report(marker + 'ERROR:page action failed');
         }
-        setTimeout(() => {
-          if (document.title.startsWith(marker)) document.title = previousTitle;
-        }, 2500);
       })()`;
       const text = Memory.allocUtf8String(wrapped);
       const value = Memory.alloc(16);
@@ -181,7 +147,7 @@ Interceptor.attach(eventAddress, {
     } finally {
       if (request.done.size === request.views.length) {
         if (request.successes > 0) {
-          pollResult(request, 0);
+          waitForResult(request);
         } else {
           pending = null;
           send({kind: 'error', requestId: request.id,
@@ -200,7 +166,7 @@ rpc.exports = {
                marker: `__PSRPC_${Number(requestId)}_${Date.now()}__`,
                pointers: views,
                views: views.map(view => view.toString()), done: new Set(),
-               successes: 0, titleEvents: 0, errors: []};
+               successes: 0, pages: new Set(), errors: []};
     for (const view of views) {
       const event = malloc(64);
       if (event.isNull()) throw new Error('QEvent allocation failed');

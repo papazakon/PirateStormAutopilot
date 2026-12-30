@@ -1,0 +1,201 @@
+"""Offline: no sockets, launchers, accounts or real game actions."""
+import asyncio
+import struct
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+
+from auto_repair import AutoRepair, repair_events
+from server_events import incoming_records, update_world
+from game_messages import split_messages
+from server import GameSession, Rule, make_game_frame, health_states
+from server_runtime import ServerAutomation, wire_event
+from group_controller import validate_group
+
+
+def batch(*records):
+    return struct.pack('>H', len(records)) + b''.join(
+        struct.pack('>H', kind) + data for kind, data in records)
+
+
+class Sink:
+    def __init__(self):
+        self.sent = []
+        self.ready = asyncio.Event()
+
+    def write(self, packet):
+        self.sent.append((time.monotonic(), packet))
+        self.ready.set()
+
+    async def drain(self):
+        pass
+
+
+class LiveLogic(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        noop = lambda *a, **k: None
+        relay = SimpleNamespace(loop=asyncio.get_running_loop(), event=noop,
+                                runtime_armed_changed=noop,
+                                runtime_repair_one_shot_completed=noop)
+        self.s = s = GameSession(relay, 'fixture', None, Sink())
+        s.uid = 7
+        s.up_writer = Sink()
+        s.upstream_confirmed = True
+        s.last_forwarded_seq = 0
+        self.a = s.automation = ServerAutomation(s, None)
+        self.addCleanup(self.a.close)
+        self.addAsyncCleanup(s.cancel)
+        await self.a.configure({'groups': []})
+
+    def test_batch(self):
+        records = [(1152, struct.pack('>IBII', 7, 1, 200, 300)),
+                   (1153, struct.pack('>IIB', 7, 180, 1)),
+                   (1154, struct.pack('>II', 7, 400))]
+        raw = batch((0, batch(*records)), (1107, b''))
+        self.assertEqual(split_messages(raw), records + [(1107, b'')])
+        self.assertIsNone(split_messages(raw[:-1]))
+        self.assertIsNone(split_messages(raw + b'x'))
+        self.assertEqual(health_states(0, make_game_frame(1, 0, raw)),
+                         [(7, 200, 300), (7, 180, None), (7, None, 400)])
+        update_world(self.s, incoming_records(0, raw), time.monotonic())
+        self.assertEqual((self.s.player_hp, self.s.player_max_hp), (180, 400))
+        self.assertTrue(self.s.in_harbor)
+
+    async def test_no_hp_no_repair_then_zero_delay_in_harbor(self):
+        self.a.set_repair(True, 0)
+        self.assertEqual(self.a.status()['repair_delay_ms'], 0)
+        update_world(self.s, [(1107, b''), (1153, struct.pack('>IIB', 7, 900, 0))], time.monotonic())
+        await asyncio.sleep(.01)
+        self.assertEqual(self.s.up_writer.sent, [])
+        self.a.observe('out', 1023)
+        update_world(self.s, [(1154, struct.pack('>II', 7, 1000))], time.monotonic())
+        await asyncio.wait_for(self.s.up_writer.ready.wait(), .3)
+        self.assertEqual(self.s.up_writer.sent[0][1][13:15], struct.pack('>H', 1070))
+        self.a.observe('in', 1072, struct.pack('>BH', 0, 1000))
+        await asyncio.sleep(.03)
+        self.assertEqual(len(self.s.up_writer.sent), 1)
+        self.assertTrue(self.a.repair.active)
+
+    async def test_repair_rechecks_damage_and_disable(self):
+        self.a.set_repair(True, 120)
+        update_world(self.s, [(1152, struct.pack('>IBII', 7, 1, 1000, 1000))], time.monotonic())
+        for h in (900, 800):
+            update_world(self.s, [(1153, struct.pack('>IIB', 7, h, 0))], time.monotonic())
+            await asyncio.sleep(.07)
+        self.assertFalse(self.s.up_writer.sent)
+        self.a.set_repair(False, 0)
+        await asyncio.sleep(.09)
+        self.assertFalse(self.s.up_writer.sent)
+
+    def test_dead_or_inconsistent(self):
+        for h,m in [(0, 100), (100, 90), (200, None), (None, 100)]:
+            self.assertIsNone(AutoRepair().next_message(
+                {'player': {'hp': h, 'max_hp': m}}, True, True, True))
+        self.assertEqual(repair_events(wire_event('in',1073,bytes([5]))), [(1073,5)])
+
+    async def test_manual_forward_and_harbor_gate(self):
+        s = self.s
+        s.selected = 42
+        s.rule = Rule(42, 500, None)
+        s.up_reader = asyncio.StreamReader()
+        frame = make_game_frame(1, 0, batch((1153, struct.pack('>IIB',42,100,1)), (1107,b'')))
+        s.up_reader.feed_data(frame)
+        s.up_reader.feed_eof()
+        await s._game_to_client()
+        self.assertEqual(s.writer.sent[0][1], frame)
+        self.assertFalse(s.up_writer.sent)
+        self.assertIsNone(s.selected)
+        self.assertTrue(s.in_harbor)
+
+    async def test_unknown_harbor_blocks_finisher_until_movement(self):
+        s = self.s
+        s.selected = 42
+        s.last_hp[42] = 100
+        s.hp_seen[42] = time.monotonic()
+        self.assertIsNone(s.in_harbor)
+        await s.arm(None, 500, 0)
+        self.assertFalse(s.up_writer.sent)
+        update_world(s, [(1015, struct.pack('>IHI', 7, 0, 0))], time.monotonic())
+        await s._maybe_fire_locked(42, 100)
+        self.assertEqual(len(s.up_writer.sent), 1)
+
+    async def test_expiry_and_stale_target(self):
+        s = self.s
+        s.in_harbor = False
+        s.selected = 42
+        s.last_hp[42] = 100
+        s.hp_seen[42] = time.monotonic() - 10
+        await s.arm(None, 500, 0)
+        self.assertFalse(s.up_writer.sent)
+        s.hp_seen[42] = time.monotonic()
+        await s.arm(None, 500, .03)
+        await asyncio.sleep(.18)
+        self.assertIsNone(s.rule)
+        self.assertEqual(len(s.up_writer.sent), 1)
+
+    async def test_queued_cancel(self):
+        flag = threading.Event()
+        async with self.s.upstream_lock:
+            task = asyncio.create_task(self.s.send_automation_messages(
+                [{'id':1579,'hex':'00000005'}], cancelled=flag))
+            await asyncio.sleep(0)
+            flag.set()
+        self.assertFalse((await task)['ok'])
+        self.assertFalse(self.s.up_writer.sent)
+
+    def test_separate_domains_and_personal_deadline(self):
+        g = self.a.groups
+        order = {'type':'order','id':5}
+        group = validate_group({'actions':[order]})
+        self.assertEqual(group['burst_center_ms'], 801)
+        self.a.observe('in', 1587, struct.pack('>h', 3000))
+        self.assertLess(g._response_driven_deadline(order, group) - time.monotonic(), .01)
+        self.a.observe('in', 1586, struct.pack('>h', 800))
+        self.assertAlmostEqual(g._response_driven_deadline(order, group) - time.monotonic(), .8, delta=.02)
+        self.a.observe('in', 1581, struct.pack('>ii', 5, 60000))
+        self.assertFalse(g._availability(order, group, time.time()) == 'ready')
+        self.assertEqual(g._availability(order, group, time.time()+61), 'ready')
+
+    async def test_live_catalog(self):
+        a = self.a
+        item = lambda ident, qty: struct.pack('>HhBiib', 1132, ident, 1, qty, 3000, 0)
+        prefix = struct.pack('>HHhiH', 1, 1059, 1, 10, 0)
+        a.observe('in', 1061, prefix + b'\x00\x02' + item(2, 7) + item(49, 2))
+        self.assertEqual(a.catalog()['items'], {2: 7, 49: 2})
+        a.observe('in', 1133, struct.pack('>hi', 2, 5))
+        self.assertEqual(a.catalog()['items'][2], 5)
+        a.observe('in', 1061, prefix + b'\x00\x01' + item(2, 8))
+        self.assertEqual(a.catalog()['items'], {2: 8, 49: 0})
+        order = lambda i, flag: struct.pack('>HiiBBiHiiiHB', 1576, i, 1, flag, 0, 0, 0, 0, 60000, 0, 0, 0)
+        a.observe('in', 1575, b'\x00\x02' + order(5, 1) + order(6, 0))
+        self.assertEqual(a.catalog()['orders'], {5: True, 6: False})
+        self.assertFalse(self.s.up_writer.sent)
+
+    async def test_group_cycle(self):
+        s = self.s
+        actions = [{'type':'order','id':i} for i in (5,6,8,9)]
+        group = validate_group({'actions':actions,'activation':'toggle'})
+        for row in actions:
+            self.a.groups.orders[row['id']] = dict(unlocked=True,cooldown=60000)
+        self.a.groups.groups = [group]
+        self.a.set_group_state(0, True)
+        for expected,code in [(5,17),(5,0),(6,0),(8,0),(9,0)]:
+            await asyncio.wait_for(s.up_writer.ready.wait(), 2)
+            s.up_writer.ready.clear()
+            packet = s.up_writer.sent[-1][1]
+            self.assertEqual(struct.unpack_from('>Hi',packet,13),(1579,expected))
+            self.a.observe('in',1580,struct.pack('>iB',expected,code))
+            if not code:
+                self.a.observe('in',1581,struct.pack('>ii',expected,60000))
+                self.a.observe('in',1586,struct.pack('>h',800))
+        stamps = [t for t,_ in s.up_writer.sent]
+        self.assertLess(stamps[1]-stamps[0],.1)
+        self.assertTrue(all(.800 <= b-a < .90 for a,b in zip(stamps[1:], stamps[2:])))
+        await asyncio.sleep(.08)
+        self.assertEqual(len(s.up_writer.sent),5)
+        self.a.observe('in',1581,struct.pack('>ii',5,0))
+        await asyncio.wait_for(s.up_writer.ready.wait(), 1.1)
+        self.assertEqual(struct.unpack_from('>Hi',s.up_writer.sent[-1][1],13),(1579,5))
+        self.a.stop_all()
+        print('order gaps (ms)', [round((b-a)*1000,2) for a,b in zip(stamps,stamps[1:])])

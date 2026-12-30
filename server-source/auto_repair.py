@@ -11,7 +11,13 @@ def repair_events(event):
     if event.get('dir') != 'in':
         return []
     msg_id = event.get('id')
-    if msg_id in (1072, 1073):
+    if msg_id == 1073:
+        try:
+            payload = bytes.fromhex(event.get('detail', ''))
+        except ValueError:
+            payload = b''
+        return [(1073, payload[0] if payload and payload[0] <= 10 else None)]
+    if msg_id == 1072:
         return [(msg_id, None)]
     if msg_id != 0 or ' | ' not in event.get('detail', ''):
         return []
@@ -46,6 +52,10 @@ class AutoRepair:
         self.success_samples = deque(maxlen=32)
         self.response_samples = deque(maxlen=32)
         self.network_rtt = 0.0
+        self.distance_policy = None
+        self.retry_interval_ms = None
+        self.shot_delay = None
+        self.rejected_at = None
         self._load_calibration()
         self.active = False
         self.pending = False
@@ -67,9 +77,9 @@ class AutoRepair:
             if payload.get('version') != self.CALIBRATION_VERSION:
                 return
             self.quiet_delay = max(
-                0.10, min(10.0, float(payload.get('quiet_delay_s', 1.00))))
+                0.0, min(10.0, float(payload.get('quiet_delay_s', 1.00))))
             self.manual_quiet_delay = max(
-                0.10, min(10.0, float(payload.get(
+                0.0, min(10.0, float(payload.get(
                     'manual_quiet_delay_s', 1.00))))
             self.quiet_delay = self.manual_quiet_delay
             self.response_timeout = max(
@@ -112,7 +122,7 @@ class AutoRepair:
 
     def set_manual_quiet_delay(self, seconds):
         """Set the user-controlled minimum delay after attack or damage."""
-        self.manual_quiet_delay = max(0.10, min(10.0, float(seconds)))
+        self.manual_quiet_delay = max(0.0, min(10.0, float(seconds)))
         self.failure_floor = 0.0
         self.quiet_delay = self.manual_quiet_delay
         self._save_calibration()
@@ -122,6 +132,9 @@ class AutoRepair:
         self.network_rtt = max(0.0, min(0.50, float(seconds)))
 
     def reset(self):
+        self.rejected_at = None
+        if self.distance_policy is not None:
+            self.distance_policy.reset()
         self.active = False
         self.pending = False
         self.last_hp = None
@@ -204,6 +217,7 @@ class AutoRepair:
                 self.last_attack = now
                 self._mark_combat(now)
             elif msg_id == 1070:
+                self.rejected_at = None
                 if (self.current_attempt is None or
                         abs(self.current_attempt['sent_at'] - now) > 0.05):
                     self._begin_attempt(now)
@@ -215,6 +229,7 @@ class AutoRepair:
             for repair_id, reason in repair_events(event):
                 self._record_response(now)
                 if repair_id == 1072:
+                    self.rejected_at = None
                     self.active = True
                     self.pending = False
                     self.wait_for_quiet = False
@@ -224,12 +239,79 @@ class AutoRepair:
                         self.current_attempt['outcome'] = 'accepted'
                 elif repair_id == 1073:
                     was_active = self.active
+                    rejected = self.pending and not was_active and reason in (2, 5)
+                    if self.retry_interval_ms is not None and not was_active and not rejected:
+                        # A duplicate stop or an unknown reason cannot authorize a retry.
+                        continue
                     self.active = self.pending = False
                     self.wait_for_quiet = reason in (2, 5)
-                    self.retry_after = now + 0.10
+                    policy = self.distance_policy if rejected else None
+                    if rejected and self.retry_interval_ms is not None:
+                        self.rejected_at = now
+                        self.retry_after = 0.0
+                    elif was_active and self.retry_interval_ms is not None:
+                        self.rejected_at = None
+                        self.retry_after = max(now, self.last_sent + self.retry_interval_ms / 1000)
+                    elif policy and policy.retry_interval_ms is not None:
+                        # Do not retry until rejection, or add a delay to a late reply.
+                        self.retry_after = max(now, self.last_sent + policy.retry_interval_ms / 1000)
+                    else:
+                        self.retry_after = now + (policy.retry_after_reject_ms if policy else 100) / 1000
                     if (self.current_attempt is not None and not was_active and
                             not self.current_attempt['hp_grew'] and reason in (2, 5)):
                         self.current_attempt['outcome'] = 'rejected'
+
+    def retry_slot(self, now):
+        """Skip elapsed slots while waiting for an explicit rejection."""
+        step = self.retry_interval_ms / 1000
+        n = max(1, int((now - self.last_sent) / step))
+        deadline = self.last_sent + n * step
+        return deadline if deadline >= now else self.last_sent + (n + 1) * step
+
+    def record_health(self, hp, now, source=None):
+        if hp is None:
+            return
+        if hp <= 0:
+            self.reset()
+            self.last_hp = 0
+            return
+        if self.last_hp is not None and hp < self.last_hp:
+            self.last_damage = now if self.retry_interval_ms is not None else now - self.network_rtt
+            if self.distance_policy is not None:
+                self.distance_policy.damage(source, now)
+            self._mark_combat(self.last_damage)
+        if self.last_hp is not None and hp > self.last_hp and (self.pending or self.active):
+            self.active = True
+            self.pending = False
+            self.last_hp_gain = now
+            if self.current_attempt is not None:
+                self.current_attempt['hp_grew'] = True
+                self.current_attempt['outcome'] = 'accepted'
+        self.last_hp = hp
+
+    def _combat_deadline(self, now):
+        shot = self.quiet_delay if self.shot_delay is None else self.shot_delay
+        attack = self.last_attack + shot if self.last_attack else 0
+        if self.distance_policy is not None and self.distance_policy.hits:
+            return max(attack, self.distance_policy.deadline(now))
+        damage = self.last_damage + self.quiet_delay if self.last_damage else 0
+        deadline = max(attack, damage)
+        if self.rejected_at is not None and self.retry_interval_ms is not None:
+            return self.retry_slot(max(deadline, self.rejected_at))
+        return deadline
+
+    def next_deadline(self, hp, maximum):
+        if not hp or not maximum or hp >= maximum:
+            return None
+        if self.active:
+            if self.retry_interval_ms is not None:
+                return None
+            return self.last_hp_gain + 2.5
+        if self.pending:
+            if self.retry_interval_ms is not None:
+                return None
+            return self.last_sent + self.response_timeout
+        return max(self.retry_after, self._combat_deadline(time.monotonic()))
 
     def next_message(self, snapshot, enabled, connected, ready, now=None):
         now = time.monotonic() if now is None else now
@@ -241,33 +323,20 @@ class AutoRepair:
         if (not isinstance(hp, int) or not isinstance(maximum, int) or
                 maximum <= 0 or hp < 0):
             return None
-        if self.last_hp is not None and hp < self.last_hp:
-            # Work on the server timeline.  The hit notification has already
-            # spent roughly one network leg travelling to us, and the repair
-            # request will spend the other leg travelling back.  Therefore the
-            # local send deadline must be advanced by the complete RTT.  An
-            # outgoing attack starts at its local send time and needs no such
-            # correction: both that attack and the later repair traverse the
-            # same outgoing leg, which cancels out.
-            damage_at = now - self.network_rtt
-            self.last_damage = damage_at
-            self._mark_combat(damage_at)
-        if self.last_hp is not None and hp > self.last_hp and (self.pending or self.active):
-            self.active = True
-            self.pending = False
-            self.last_hp_gain = now
-            if self.current_attempt is not None:
-                self.current_attempt['hp_grew'] = True
-                self.current_attempt['outcome'] = 'accepted'
-        self.last_hp = hp
-        if hp >= maximum:
+        self.record_health(hp, now)
+        if hp == 0 or hp > maximum:
+            return None
+        if hp == maximum:
             self.wait_for_quiet = False
             if self.active or self.pending:
                 self.active = self.pending = False
                 return 1071
             return None
+        # In fixed-interval mode only a server event can release the request.
+        if self.retry_interval_ms is not None and (self.pending or self.active):
+            return None
         if self.active:
-            if now - self.last_hp_gain <= 2.5:
+            if now - self.last_hp_gain < 2.5:
                 return None
             self.active = self.pending = False
             self.retry_after = now + 0.10
@@ -277,12 +346,12 @@ class AutoRepair:
         if self.pending:
             self.pending = False
             self.retry_after = now + 0.10
-        last_combat = max(self.last_attack, self.last_damage)
-        if last_combat and now - last_combat < self.quiet_delay:
+        if now < self._combat_deadline(now):
             return None
         if now < self.retry_after:
             return None
         self.pending = True
+        self.rejected_at = None
         self.last_sent = now
         self.retry_after = now + self.response_timeout
         self._begin_attempt(now)

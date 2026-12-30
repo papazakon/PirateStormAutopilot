@@ -43,7 +43,9 @@ def validate_group(source):
             actions.append({'type': kind, 'id': ident})
     legacy_step = max(1, min(1000, int(source.get('burst_step_ms', 5))))
     legacy_count = max(1, min(21, int(source.get('burst_count', 5))))
-    if 'burst_center_ms' in source:
+    if not any(k in source for k in ('burst_center_ms', 'burst_start_ms', 'burst_count', 'burst_step_ms')):
+        center = 801
+    elif 'burst_center_ms' in source:
         center = max(0, min(10000, int(source['burst_center_ms'])))
     else:
         legacy_start = max(0, min(10000, int(source.get('burst_start_ms', 801))))
@@ -87,6 +89,7 @@ class GroupController:
         self.groups = []
         self.inventory = {}
         self.unknown_retry_at = {}
+        self.repeat_blocked_until = {}
         self.orders = {}
         self.buffs = {}
         self.selected = None
@@ -100,6 +103,8 @@ class GroupController:
         self.repeat_sender = None
         self.last_cycle_finished = 0.0
         self.cancel = threading.Event()
+        self.response_signal = threading.Event()
+        self.repeat_signal = threading.Event()
         self.confirmed = set()
         self.rejected = {}
         self.response_mono = {}
@@ -115,6 +120,10 @@ class GroupController:
         self.external_sends = {}
         self.accepted_send_by_key = {}
         self.accepted_global_send_mono = None
+        self.item_global_until = 0.0
+        self.item_accepted_mono = None
+        self.item_global_ms = None
+        self.item_global_seen = 0.0
         self.mapping_uncertain = False
         self.send_overheads = []
         self.server_global_until = 0.0
@@ -167,6 +176,7 @@ class GroupController:
     def reset(self):
         self.inventory.clear()
         self.unknown_retry_at.clear()
+        self.repeat_blocked_until.clear()
         self.orders.clear()
         self.buffs.clear()
         self.selected = None
@@ -182,6 +192,10 @@ class GroupController:
         self.external_sends.clear()
         self.accepted_send_by_key.clear()
         self.accepted_global_send_mono = None
+        self.item_global_until = 0.0
+        self.item_accepted_mono = None
+        self.item_global_ms = None
+        self.item_global_seen = 0.0
         self.mapping_uncertain = False
         self.send_overheads = []
         self.fast_poll_until = 0.0
@@ -201,11 +215,19 @@ class GroupController:
                 self.reset()
             return
         now = event.get('time', time.time())
-        for kind, data in observations(event, ITEM_IDS):
+        changes = observations(event, ITEM_IDS)
+        if changes and self.armed_indices:
+            self.repeat_signal.set()
+        for kind, data in changes:
+            if kind == 'inventory_snapshot':
+                for ident, old in self.inventory.items():
+                    if ident not in data:
+                        old['qty'] = 0
+                continue
             if kind == 'orders':
                 safety = 0.001 if getattr(self.keeper, 'response_driven', False) else 0.0
                 self.orders = {row['id']: {**row, 'cooldown_until':
-                               now + row['current_cd'] / 1000 + safety}
+                               now + row['current_cd'] / 1000 + (safety if row['current_cd'] else 0)}
                                for row in data}
                 continue
             ident = data.get('id')
@@ -230,6 +252,7 @@ class GroupController:
                 key = ('order', ident)
                 self.response_mono[key] = time.monotonic()
                 if data['status'] == 0:
+                    self.repeat_blocked_until.pop(key, None)
                     self.confirmed.add(key)
                     matched = self._match_response(key, True)
                     if matched is None:
@@ -237,9 +260,16 @@ class GroupController:
                     if matched is not None:
                         self._record_accepted_send(key, matched)
                     order = self.orders.get(ident)
-                    if order and order.get('cooldown'):
-                        order['cooldown_until'] = self._send_based_cooldown(
-                            key, order['cooldown'], now)
+                    if order:
+                        # The server may send the individual update before the result.
+                        duration = order.get('cooldown')
+                        if (matched is not None and 'remaining_at' in order and
+                                self._wall_to_mono(order['remaining_at']) >= matched - .001
+                                and now - order['remaining_at'] < 1.2):
+                            duration = order['remaining_ms']
+                        if duration:
+                            order['cooldown_until'] = self._send_based_cooldown(
+                                key, duration, now)
                 else:
                     self.rejected[key] = data['status']
                     if self._match_response(key, False) is None:
@@ -250,8 +280,25 @@ class GroupController:
                 self.unknown_retry_at[ident] = now + (30 if data['status'] == 0 else 120)
                 self._match_response(('item', ident), False)
             elif kind == 'order_cooldown':
-                self.orders.setdefault(ident, {})['cooldown_until'] = (
-                    self._send_based_cooldown(('order', ident), data['ms'], now))
+                order = self.orders.setdefault(ident, {})
+                order['remaining_ms'] = data['ms']
+                order['remaining_at'] = now
+                order['cooldown_until'] = now + data['ms'] / 1000
+                if data['ms']:
+                    order['cooldown_until'] += .001
+                    key = ('order', ident)
+                    if (self.current_key == key and self.attempts and
+                            self.attempts[-1].get('actual_at') is not None and
+                            key not in self.rejected and key not in self.confirmed):
+                        # A cooldown without a result must block further sends.
+                        self.response_signal.set()
+                    if key in self.confirmed:
+                        order['cooldown_until'] = self._send_based_cooldown(key, data['ms'], now)
+            elif kind == 'item_global_cooldown':
+                self.item_global_ms = data['ms']
+                self.item_global_seen = time.monotonic()
+                self.item_global_until = now + data['ms'] / 1000
+                self._correct_item_deadline()
             elif kind == 'global_cooldown':
                 self.server_global_until = now + data['ms'] / 1000
                 self.last_global_ms = data['ms']
@@ -285,6 +332,9 @@ class GroupController:
                         # separately recorded manual request.
                         self.mapping_uncertain = True
 
+        if self.current_key in self.confirmed or self.current_key in self.rejected:
+            self.response_signal.set()
+
     @staticmethod
     def _wall_to_mono(event_time):
         age = max(0.0, min(3.0, time.time() - event_time))
@@ -311,7 +361,12 @@ class GroupController:
         return sent
 
     def _record_accepted_send(self, key, sent_mono):
+        # Timers use the socket write, including for manual activations.
         self.accepted_send_by_key[key] = sent_mono
+        if key[0] == 'item':
+            self.item_accepted_mono = sent_mono
+            self._correct_item_deadline()
+            return
         self.accepted_global_send_mono = sent_mono
         self._correct_global_deadline()
 
@@ -328,7 +383,6 @@ class GroupController:
                     if attempt['outcome'] is True:
                         self.accepted_send_mono = attempt['actual_at']
                         self._record_accepted_send(key, self.accepted_send_mono)
-                        self._correct_global_deadline()
                 else:
                     self.mapping_uncertain = True
                 return
@@ -350,6 +404,12 @@ class GroupController:
                 return attempt.get('actual_at') or attempt['at']
         self.mapping_uncertain = True
         return None
+
+    def _correct_item_deadline(self):
+        anchor = self.item_accepted_mono
+        if anchor is not None and 0 <= self.item_global_seen - anchor < 1:
+            remaining = anchor + self.item_global_ms / 1000 - time.monotonic()
+            self.item_global_until = time.time() + max(0.0, remaining)
 
     def _correct_global_deadline(self):
         anchor = self.accepted_global_send_mono
@@ -439,11 +499,14 @@ class GroupController:
                 return 'skip:нет выбранной цели'
         return 'ready'
 
-    def trigger(self, index, send):
+    def trigger(self, index, send, *, require_armed=False):
         with self.keeper.lock:
             if self.busy or not 0 <= index < len(self.groups):
                 return False
-            self.cancel.clear()
+            if require_armed and index not in self.armed_indices:
+                return False
+            # A queued operation retains the cancellation of its original run.
+            self.cancel = threading.Event()
             self.busy = True
             self.active_group_index = index
             reference = self.groups[index]
@@ -461,6 +524,8 @@ class GroupController:
             self.one_shot_indices.clear()
             self.repeat_sender = None
             self.cancel.set()
+            self.repeat_signal.set()
+            self.response_signal.set()
 
     def arm(self, index, send):
         with self.keeper.lock:
@@ -470,6 +535,7 @@ class GroupController:
             if self.groups[index].get('activation', 'toggle') == 'single':
                 self.one_shot_indices.add(index)
             self.repeat_sender = send
+            self.repeat_signal.set()
             self.keeper.note(f'Группа {index + 1}: включена')
             return True
 
@@ -484,6 +550,8 @@ class GroupController:
                 self.repeat_sender = None
             if self.active_group_index in removed:
                 self.cancel.set()
+                self.response_signal.set()
+            self.repeat_signal.set()
             for old in sorted(removed):
                 self.keeper.note(f'Группа {old + 1}: выключена')
             return True
@@ -497,13 +565,47 @@ class GroupController:
             location_ready = (self.keeper.connected and self.keeper.seen_login and
                               ((self.keeper.ready and self.keeper.in_harbor is False) or
                                (action['type'] == 'item' and self.keeper.in_harbor is True)))
+            key = (action['type'], action['id'])
+            if self.repeat_blocked_until.get(key, 0) > time.monotonic():
+                continue
             if location_ready and self._availability(action, group, now) == 'ready':
                 return True
         return False
 
+    def _next_wake(self, armed):
+        """Wake at the first timed state change, or on an incoming event."""
+        if not getattr(self.keeper, 'precise_server_schedule', False):
+            return .05
+        if self.busy or not armed:
+            return None
+        now = time.time()
+        waits = []
+        for index in armed:
+            group = self.groups[index]
+            for action in group['actions']:
+                key = (action['type'], action['id'])
+                blocked = self.repeat_blocked_until.get(key, 0) - time.monotonic()
+                if blocked > 0:
+                    waits.append(blocked)
+                deadline = self._cooldown_until(action, self.orders, self.inventory)
+                if deadline > now:
+                    waits.append(deadline - now)
+                if group['skip_active']:
+                    delay = self._active_remaining(action, now) - group['threshold']
+                    if 0 < delay < float('inf'):
+                        waits.append(delay)
+                if action['type'] == 'item':
+                    retry = self.unknown_retry_at.get(action['id'], 0)
+                    if retry > now:
+                        waits.append(retry - now)
+        return max(.001, min(waits, default=1.0))
+
     def _repeat_loop(self):
         while self.keeper.running:
             with self.keeper.lock:
+                self.repeat_signal.clear()
+                if not self.keeper.running:
+                    return
                 armed = sorted(self.armed_indices)
                 once = [i for i in armed if i in self.one_shot_indices]
                 ready_indices = [i for i in armed if i not in self.one_shot_indices
@@ -513,13 +615,14 @@ class GroupController:
                          if ready_indices else None)
                 sender = self.repeat_sender
                 ready = (index is not None and sender is not None and
-                         self.keeper.enabled and not self.busy and
-                         time.monotonic() - self.last_cycle_finished >= 0.05)
-            if ready:
-                if self.trigger(index, sender):
+                         self.keeper.enabled and not self.busy)
+                wait = (max(0, self.last_cycle_finished + .05 - time.monotonic())
+                        if ready else self._next_wake(armed))
+            if ready and not wait:
+                if self.trigger(index, sender, require_armed=True):
                     self.repeat_cursor += 1
-            time.sleep(0.005 if getattr(self.keeper, 'response_driven', False)
-                       else 0.05)
+                continue
+            self.repeat_signal.wait(wait)
 
     def _terminal_rejection(self, key):
         code = self.rejected.get(key)
@@ -546,7 +649,7 @@ class GroupController:
         message = ({'id': 1579, 'hex': ident.to_bytes(4, 'big').hex()} if kind == 'order'
                    else {'id': 1130, 'hex': ident.to_bytes(2, 'big').hex()})
         with self.keeper.lock:
-            if (kind, ident) in self.confirmed:
+            if self.cancel.is_set() or (kind, ident) in self.confirmed:  # no stale retries
                 return False
             now = time.time()
             self.last_action = (kind, ident, now)
@@ -580,10 +683,11 @@ class GroupController:
                     return 'accepted', 0
                 if key in self.rejected:
                     return 'rejected', self.rejected[key]
+                self.response_signal.clear()
             left = deadline - time.monotonic()
             if left <= 0:
                 return 'timeout', None
-            self.cancel.wait(min(0.002, left))
+            self.response_signal.wait(min(0.05, left))
         return 'cancelled', None
 
     def _response_inferred(self, action, group):
@@ -604,6 +708,9 @@ class GroupController:
                 action, self.orders, self.inventory)
             server_wall = self.server_global_until
             accepted = self.accepted_global_send_mono
+            if action['type'] == 'item':
+                server_wall = self.item_global_until
+                accepted = self.item_accepted_mono
             interval = group['burst_center_ms'] / 1000
         deadline = now_mono
         if accepted is not None:
@@ -618,6 +725,8 @@ class GroupController:
             kind, ident = action['type'], action['id']
             key = (kind, ident)
             label = action_name(action)
+            if self.repeat_blocked_until.get(key, 0) > time.monotonic():
+                continue
             retrying = False
             retry_count = 0
             response_started = time.monotonic()
@@ -668,7 +777,13 @@ class GroupController:
                         self.keeper.note(label + ': уже действует')
                     break
                 if state != 'ready':
-                    retrying = retrying or state.startswith('skip:перезарядка')
+                    if state.startswith('skip:перезарядка') and retrying:
+                        # Recheck at the actual deadline, not at the preparation time.
+                        if not self._sleep_until(deadline):
+                            return
+                        continue
+                    if state.startswith('skip:'):
+                        break
                     continue
 
                 with self.keeper.lock:
@@ -711,6 +826,8 @@ class GroupController:
                         terminal = self._terminal_rejection(key)
                     if terminal:
                         with self.keeper.lock:
+                            # Do not let a toggle turn a terminal refusal into a hot loop.
+                            self.repeat_blocked_until[key] = time.monotonic() + 10
                             self.keeper.note(
                                 f'{label}: отклонен сервером, код {code}')
                         break
@@ -894,3 +1011,6 @@ class GroupController:
                     if not self.armed_indices:
                         self.repeat_sender = None
                 self.last_cycle_finished = time.monotonic()
+                self.repeat_signal.set()
+                if one_shot and hasattr(self.keeper, 'armed_changed'):
+                    self.keeper.armed_changed()

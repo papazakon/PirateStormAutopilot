@@ -1,0 +1,125 @@
+"""Passive state updates from the game connection. No I/O or timers."""
+import struct
+
+if __package__:
+    from .game_messages import split_messages
+else:
+    from game_messages import split_messages
+
+HP_TYPES = {1012, 1025, 1152, 1153, 1154}
+
+
+def health_states(
+        msg_id: int, frame: bytes
+) -> list[tuple[int, int | None, int | None]]:
+    """Read current and maximum HP from authoritative server messages."""
+    body = frame[15:]
+    if msg_id == 1152 and len(body) >= 13:
+        target, _graphic, hp, maximum = struct.unpack_from('>IBII', body)
+        if 0 < target < 2**31 and 0 <= hp <= maximum and 0 < maximum <= 100_000_000:
+            return [(target, hp, maximum)]
+        return []
+    if msg_id == 1025 and len(body) >= 17:
+        _source, target, _kind, _ammo, _impact, hp, _flags = (
+            struct.unpack_from('>IIBhBiB', body))
+        return [(target, hp, None)] if 0 < target < 2**31 and 0 <= hp <= 100_000_000 else []
+    if msg_id == 1153 and len(body) >= 8:
+        target, hp = struct.unpack_from('>II', body)
+        return [(target, hp, None)] if 0 < target < 2**31 and hp <= 100_000_000 else []
+    if msg_id == 1154 and len(body) >= 8:
+        target, maximum = struct.unpack_from('>II', body)
+        return [(target, None, maximum)] if 0 < target < 2**31 and 0 < maximum <= 100_000_000 else []
+    if msg_id not in (0, 1012):
+        return []
+    if msg_id == 0:
+        messages = split_messages(body)
+        if messages is not None:
+            return [row for kind, data in messages if kind in HP_TYPES
+                    for row in health_states(kind, bytes(15) + data)]
+    source = body if msg_id == 0 else b'\x03\xf4' + body
+    found = []
+    marker = b'\x03\xf4'
+    start = 0
+    while (at := source.find(marker, start)) >= 0:
+        start = at + 2
+        try:
+            target, kind, _graphic, _avatar, hp, maximum = (
+                struct.unpack_from('>IHHBii', source, at + 2))
+            name_size = struct.unpack_from('>H', source, at + 19)[0]
+            pos = at + 21 + name_size + 2 + 1 + 4 + 4 + 1
+            guild_size = struct.unpack_from('>H', source, pos)[0]
+            pos += 2 + guild_size + 2
+            x, y = struct.unpack_from('>hh', source, pos)
+        except struct.error:
+            continue
+        if (0 < target < 2**31 and kind <= 5 and
+                0 <= hp <= maximum <= 100_000_000 and
+                name_size <= 160 and guild_size <= 80 and
+                0 <= x < 30_000 and 0 <= y < 30_000):
+            found.append((target, hp, maximum))
+    return found
+
+
+
+def incoming_records(kind, body):
+    if kind == 0:
+        records = split_messages(body)
+        if records is not None:
+            return records
+    return [(kind, body)]
+
+
+def update_world(session, records, now):
+    """Apply the whole batch before deciding whether the selected ship is eligible."""
+    changed = set()
+    own = False
+    repair = getattr(session.automation, 'repair', None)
+    distance = getattr(repair, 'distance_policy', None)
+    for kind, data in records:
+        if distance is not None and kind in (1010, 1012, 1014, 1015, 1107, 1271):
+            distance.movement(session.uid, kind, data, now)
+        if kind in (1107, 1271):
+            session.in_harbor = True
+            session.selected = None
+            session.last_hp.clear()
+            session.hp_seen.clear()
+            session._cancel_attack_pulse_locked()
+            if session.rule:
+                session.rule.target = session.rule.fired_target = None
+        elif kind == 1015 and len(data) >= 10 and int.from_bytes(data[:4], 'big') == session.uid:
+            session.in_harbor = False
+        elif kind == 1014 and len(data) >= 4:
+            removed = int.from_bytes(data[:4], 'big')
+            session.last_hp.pop(removed, None)
+            session.hp_seen.pop(removed, None)
+            if session.selected == removed:
+                session.selected = None
+                session._cancel_attack_pulse_locked()
+                if session.rule:
+                    session.rule.target = session.rule.fired_target = None
+                session.relay.event('selected_target_removed', session=session.id,
+                                    uid=session.uid, target=removed)
+        elif kind in HP_TYPES or kind == 0:
+            for target, hp, maximum in health_states(kind, bytes(15) + data):
+                if hp is not None:
+                    session.last_hp[target] = hp
+                    session.hp_seen[target] = now
+                    changed.add(target)
+                if target == session.uid:
+                    own = True
+                    if hp is not None:
+                        session.player_hp = hp
+                        if session.automation is not None:
+                            source = int.from_bytes(data[:4], 'big') if kind == 1025 else None
+                            session.automation.health_changed(now, source)
+                    if maximum is not None:
+                        session.player_max_hp = maximum
+            if kind == 1025 and len(data) >= 17:
+                source, target = struct.unpack_from('>II', data)
+                if source == session.uid:
+                    session.confirm_attack(target, now)
+    if own and session.automation is not None:
+        session.automation.repair_changed.set()
+    if session.player_hp == 0:
+        session._cancel_attack_pulse_locked()
+    return session.selected in changed
