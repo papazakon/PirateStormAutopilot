@@ -152,7 +152,7 @@ class ArenaSeries:
             self.stop()
         return []
 
-    def resolve(self, now, serial, target, result):
+    def resolve(self, now, serial, target, result, ready_at=None):
         if (
             self.pending is None
             or serial != self.pending
@@ -167,20 +167,49 @@ class ArenaSeries:
             # An accepted launch alone says nothing about the victim.
             return False
         self.pending = None
-        retry_limit = (
-            self.profile["retries"] if self.index == 0 else self.profile["step_retries"]
-        )
-        if result == "refused" and self.tries <= retry_limit:
-            # The first defensive action follows its explicit retry setting.
+        retry_limit = self.profile["step_retries"]
+        if result == "refused" and self.index == 0 and self.profile["series"]:
+            # A refused opening defence must not hold the blindness chain.
+            # If another accepted action already owns the shared gate, use
+            # its authoritative deadline. Otherwise keep one conservative
+            # gate after the refused attempt before starting the next step.
+            fallback = self.sent + self.profile["gap_ms"]
+            known = (
+                ready_at
+                if type(ready_at) in (int, float)
+                and isfinite(ready_at)
+                and ready_at > now
+                else fallback
+            )
+            self._next(max(now, known))
+        elif (
+            result == "refused"
+            and self.index == 0
+            and self.tries <= self.profile["retries"]
+        ):
+            self.deadline = now
+        elif result == "refused" and self.tries <= retry_limit:
             # Series actions retry on the shared 800 ms gate so a refusal can
             # never advance the sequence or collide with the next step.
-            self.deadline = now if self.index == 0 else max(now, self.sent + self.profile["gap_ms"])
+            self.deadline = max(now, self.sent + self.profile["gap_ms"])
         else:
             delay = self.profile["gap_ms"]
             if result in ("hit", "active") and self.index:
                 delay = max(delay, self.rows[self.index][2])
             self._next(max(now, self.sent + delay))
         return True
+
+    def skip_opening(self, now, ready_at, reason="unavailable", ammo=None):
+        """Skip an opening action known to be unavailable before sending it."""
+        if self.target is None or self.index != 0 or self.pending is not None:
+            return []
+        actions = [{"event": "skip", "at": now, "slot": 0, "reason": reason}]
+        if self.profile["counter"] and not self.counter_done and ammo is not None:
+            self.counter_done = True
+            actions.append(self._counter(now, ammo, 1))
+        due = max(now, ready_at)
+        self._next(due)
+        return actions
 
     def advance(
         self,

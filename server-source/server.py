@@ -305,11 +305,15 @@ class GameSession(FinisherMixin):
                 async with self.upstream_lock:
                     now = time.monotonic()
                     target_updated = update_world(self, records, now)
-                    await self.arena.react_locked(self, records, now)
-                    self.details.observe(records)
                     if self.automation is not None:
                         for kind, body in records:
                             self.automation.observe('in', kind, body, 'server')
+                    # Arena scheduling consumes the authoritative cooldowns
+                    # from this very server batch. Process automation state
+                    # first so an opening refusal can use the nearest real
+                    # free window instead of adding a fresh full 800 ms gate.
+                    await self.arena.react_locked(self, records, now)
+                    self.details.observe(records)
                     if target_updated:
                         await self._maybe_fire_locked(self.selected, self.last_hp.get(self.selected))
                 if msg_id == 1131 and len(frame) >= 18:

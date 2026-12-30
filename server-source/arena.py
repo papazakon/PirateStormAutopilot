@@ -4,7 +4,7 @@ import asyncio
 import logging
 import struct
 import time
-from math import hypot
+from math import hypot, isfinite
 
 if __package__:
     from .arena_series import ArenaSeries, check_arena_profile, new_arena_profile
@@ -164,15 +164,35 @@ class Arena:
     def _effect_snapshot(self, target):
         return dict(self.effects.get(target, {}))
 
-    def _ready_at(self, session, now):
+    def _timing(self, session, now, index=None):
         groups = getattr(getattr(session, 'automation', None), 'groups', None)
         runner = self.runner
         if not groups or not runner or runner.target is None:
-            return now * 1000
-        kind = runner.rows[runner.index][0]
-        wall = (getattr(groups, 'item_global_until', 0.0) if kind == 'item'
-                else getattr(groups, 'server_global_until', 0.0))
-        return now * 1000 + max(0.0, wall - time.time()) * 1000
+            return now * 1000, now * 1000, False
+        slot = runner.index if index is None else index
+        if not 0 <= slot < len(runner.rows):
+            return now * 1000, now * 1000, False
+        kind, ident = runner.rows[slot][:2]
+        if kind == 'item':
+            global_wall = getattr(groups, 'item_global_until', 0.0)
+            accepted = getattr(groups, 'item_accepted_mono', None)
+            state = getattr(groups, 'inventory', {}).get(ident, {})
+        else:
+            global_wall = getattr(groups, 'server_global_until', 0.0)
+            accepted = getattr(groups, 'accepted_global_send_mono', None)
+            state = getattr(groups, 'orders', {}).get(ident, {})
+        wall_now = time.time()
+        global_at = now + max(0.0, global_wall - wall_now)
+        if type(accepted) in (int, float) and isfinite(accepted):
+            global_at = max(global_at, accepted + runner.profile['gap_ms'] / 1000)
+        personal_wall = state.get('cooldown_until', 0.0)
+        personal_at = now + max(0.0, personal_wall - wall_now)
+        missing = kind == 'item' and state.get('qty') == 0
+        return global_at * 1000, personal_at * 1000, missing
+
+    def _ready_at(self, session, now, index=None):
+        global_at, personal_at, _missing = self._timing(session, now, index)
+        return max(global_at, personal_at)
 
     def _schedule(self, session):
         if self.timer:
@@ -206,7 +226,9 @@ class Arena:
         if not runner or runner.pending is None:
             return False
         serial, target = runner.pending, runner.target
-        if not runner.resolve(now * 1000, serial, target, result):
+        next_ready = (self._ready_at(session, now, runner.index + 1)
+                      if result == 'refused' and runner.index == 0 else None)
+        if not runner.resolve(now * 1000, serial, target, result, next_ready):
             return False
         self.reason = reason
         self.result = ('retry' if result == 'refused' and runner.target is not None
@@ -382,7 +404,24 @@ class Arena:
             return
         available = (not session.closed and session.in_harbor is False and
                      session.player_hp != 0 and session.last_hp.get(runner.target, 1) != 0)
-        actions = runner.advance(
+        actions = []
+        if (runner.profile['series'] and runner.index == 0 and runner.pending is None
+                and runner.deadline is not None
+                and now * 1000 >= runner.deadline):
+            global_at, personal_at, missing = self._timing(session, now, 0)
+            due = now * 1000
+            reason = None
+            if global_at > due + .001:
+                reason = 'opening_global_gate'
+                due = self._ready_at(session, now, 1)
+            elif missing or personal_at > due + .001:
+                reason = 'opening_unavailable'
+                due = max(now * 1000 + runner.profile['gap_ms'],
+                          self._ready_at(session, now, 1))
+            if reason:
+                actions.extend(runner.skip_opening(
+                    now * 1000, due, reason, ammo=True))
+        actions.extend(runner.advance(
             now * 1000,
             distance=self._distance(session, runner.target, now),
             effects=self._effect_snapshot(runner.target),
@@ -390,7 +429,7 @@ class Arena:
             available=available,
             ready_at=self._ready_at(session, now),
             player=runner.target in self.players,
-        )
+        ))
         actions.extend(self._counter_retries)
         self._counter_retries = []
         for event in actions:

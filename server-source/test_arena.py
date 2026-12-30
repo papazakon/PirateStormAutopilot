@@ -191,7 +191,7 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await self.a.react_locked(self.s,[(1133,struct.pack('>hi',46,9))],t+.01)
         await self.a.react_locked(self.s,[],t+.799)
         self.assertEqual(len(self.out),1)
-        await self.a.react_locked(self.s,[],t+.8)
+        await self.a.react_locked(self.s,[],t+.801)
         self.assertIn((1130,struct.pack('>h',59)),self.out)
         groups.inventory[59]['qty']=19
         await self.a.react_locked(self.s,[(1133,struct.pack('>hi',59,19))],t+.805)
@@ -200,8 +200,38 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         before=sum(1 for row in self.out if row==(1130,struct.pack('>h',82)))
         await self.a.react_locked(self.s,[],t+3.799)
         self.assertEqual(sum(1 for row in self.out if row==(1130,struct.pack('>h',82))),before)
-        await self.a.react_locked(self.s,[],t+3.8)
+        await self.a.react_locked(self.s,[],t+3.802)
         self.assertIn((1130,struct.pack('>h',82)),self.out)
+
+    async def test_series_skips_opening_at_existing_global_gate(self):
+        t=time.monotonic()
+        groups = SimpleNamespace(
+            inventory={46:{'qty':10},59:{'qty':20}},
+            item_global_until=0, server_global_until=0,
+            item_accepted_mono=t-.7, accepted_global_send_mono=None)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        self.a.configure(self.series_config())
+        await self.a.react_locked(self.s,[hit(42)],t)
+        self.assertNotIn((1130,struct.pack('>h',46)),self.out)
+        await self.a.react_locked(self.s,[],t+.099)
+        self.assertFalse(self.out)
+        await self.a.react_locked(self.s,[],t+.101)
+        self.assertIn((1130,struct.pack('>h',59)),self.out)
+
+    async def test_series_missing_opening_keeps_safe_800_ms_gate(self):
+        groups = SimpleNamespace(
+            inventory={46:{'qty':0},59:{'qty':20}},
+            item_global_until=0, server_global_until=0,
+            item_accepted_mono=None, accepted_global_send_mono=None)
+        self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
+        self.a.configure(self.series_config())
+        t=time.monotonic()
+        await self.a.react_locked(self.s,[hit(42)],t)
+        self.assertFalse(self.out)
+        await self.a.react_locked(self.s,[],t+.799)
+        self.assertFalse(self.out)
+        await self.a.react_locked(self.s,[],t+.801)
+        self.assertIn((1130,struct.pack('>h',59)),self.out)
 
     async def test_series_refusal_retries_same_step_after_800_ms(self):
         groups = SimpleNamespace(inventory={46:{'qty':10},59:{'qty':20}},
