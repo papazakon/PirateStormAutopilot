@@ -120,19 +120,32 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         await s._maybe_fire_locked(42, 100)
         self.assertEqual(len(s.up_writer.sent), 1)
 
-    async def test_expiry_and_stale_target(self):
+    async def test_visible_target_hp_stays_valid_until_removal(self):
         s = self.s
         s.in_harbor = False
         s.selected = 42
         s.last_hp[42] = 100
         s.hp_seen[42] = time.monotonic() - 10
-        await s.arm(None, 500, 0)
-        self.assertFalse(s.up_writer.sent)
-        s.hp_seen[42] = time.monotonic()
         await s.arm(None, 500, .03)
+        self.assertEqual(len(s.up_writer.sent), 1)
         await asyncio.sleep(.18)
         self.assertIsNone(s.rule)
         self.assertEqual(len(s.up_writer.sent), 1)
+
+    async def test_prearmed_selection_uses_cached_visible_mob_hp(self):
+        s = self.s
+        s.in_harbor = False
+        s.last_hp[42] = 2206
+        s.hp_seen[42] = time.monotonic() - 30
+        await s.arm(None, 6000, 0, rocket_id=7)
+        self.assertFalse(s.up_writer.sent)
+        s.selected = 42
+        s.rule.target = 42
+        await s._maybe_fire_locked(42, s.last_hp[42])
+        self.assertEqual(len(s.up_writer.sent), 1)
+        payload = s.up_writer.sent[0][1]
+        self.assertIn(struct.pack('>H', 1023), payload)
+        self.assertIn(struct.pack('>Hh', 1130, 7), payload)
 
     async def test_queued_cancel(self):
         flag = threading.Event()

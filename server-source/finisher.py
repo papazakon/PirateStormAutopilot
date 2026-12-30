@@ -8,7 +8,6 @@ from dataclasses import dataclass
 ROCKET_IDS = frozenset((7, 8, 10, 23, 36, 38, 43, 45, 53, 55, 59, 66,
                         68, 69, 71, 74, 82, 89, 90, 91, 93, 99, 107, 108, 112))
 
-TARGET_MAX_AGE = 5.0
 CONFIRM_WINDOW = 3.0
 
 
@@ -64,7 +63,7 @@ class FinisherMixin:
     def _eligible(self, target):
         return (not self.closed and self.in_harbor is False and self.player_hp != 0
                 and target != self.uid and self.selected == target
-                and time.monotonic() - self.hp_seen.get(target, 0) <= TARGET_MAX_AGE)
+                and target in self.last_hp)
 
     async def arm(self, target: int | None, threshold: int, ttl: int,
                   order_id: int | None = None, rocket_id: int | None = None,
