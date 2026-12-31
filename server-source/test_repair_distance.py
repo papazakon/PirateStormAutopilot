@@ -63,14 +63,16 @@ class DistanceTests(unittest.TestCase):
             self.assertEqual(self.send(11.050), 1070)
             t = 11.055
             self.a.observe(dict(dir='out', id=1070), now=t)
-            self.assertIsNone(self.a.next_deadline(90, 100))
+            self.assertAlmostEqual(
+                self.a.next_deadline(90, 100),
+                t + self.a.response_timeout)
             self.assertIsNone(self.send(t + reply/1000))
             self.a.observe(dict(dir='in', id=1073, detail='05'), now=t + reply/1000)
             self.assertAlmostEqual(self.a.next_deadline(90, 100), t + slot/1000)
             self.assertIsNone(self.send(t + slot/1000 - .001))
             self.assertEqual(self.send(t + slot/1000), 1070)
             self.a.observe(dict(dir='in', id=1072), now=t + slot/1000 + .01)
-            self.assertIsNone(self.send(t + 10))
+            self.assertEqual(self.send(t + 10), 1071)
 
     def test_fixed_silence_and_hp(self):
         self.a.distance_policy = None
@@ -79,7 +81,9 @@ class DistanceTests(unittest.TestCase):
         for t in (10.253, 10.506, 20):
             self.assertIsNone(self.send(t))
         self.a.record_health(95, 21)
-        self.assertIsNone(self.send(30))
+        self.assertEqual(self.send(30), 1070)
+        self.a.observe(dict(dir='in', id=1072), now=30.01)
+        self.a.record_health(96, 30.1)
         self.assertTrue(self.a.active)
 
     def test_rejection_timer_from_send(self):

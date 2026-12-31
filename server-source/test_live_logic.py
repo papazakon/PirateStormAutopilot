@@ -7,7 +7,8 @@ import unittest
 from types import SimpleNamespace
 
 from auto_repair import AutoRepair, repair_events
-from server_events import incoming_records, update_world
+from server_events import (bonus_wave_snapshot, incoming_records, map_snapshot,
+                           update_world)
 from game_messages import split_messages
 from server import GameSession, Rule, make_game_frame, health_states
 from server_runtime import ServerAutomation, wire_event
@@ -61,6 +62,23 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         update_world(self.s, incoming_records(0, raw), time.monotonic())
         self.assertEqual((self.s.player_hp, self.s.player_max_hp), (180, 400))
         self.assertTrue(self.s.in_harbor)
+
+    def test_map_and_bonus_wave_are_authoritative_server_state(self):
+        map_data = struct.pack('>hBhhH', 13, 1, 4800, 4800, 0)
+        wave_data = struct.pack('>BH', 7, 2) + b'\x04\x08\x00\x01' * 2
+        self.assertEqual(map_snapshot(1010, map_data), (13, 4800, 4800))
+        self.assertEqual(bonus_wave_snapshot(1197, wave_data), 7)
+        update_world(self.s, [(1010, map_data), (1197, wave_data)],
+                     time.monotonic())
+        self.assertEqual(self.s.map_id, 13)
+        self.assertEqual(self.s.map_size, (4800, 4800))
+        self.assertEqual(self.s.bonus_wave, 7)
+
+    def test_invalid_map_and_wave_are_ignored(self):
+        self.assertIsNone(map_snapshot(
+            1010, struct.pack('>hBhhH', 13, 1, 100, 4800, 0)))
+        self.assertIsNone(bonus_wave_snapshot(
+            1197, struct.pack('>BH', 7, 2) + b'bad'))
 
     async def test_no_hp_no_repair_then_unknown_max_still_repairs(self):
         self.a.set_repair(True, 0)

@@ -41,6 +41,7 @@ class AutoRepair:
 
     CALIBRATION_VERSION = 1
     CLEAN_WINDOW = 5.0
+    ACTIVE_PROGRESS_TIMEOUT = 2.5
 
     def __init__(self, calibration_path=None):
         self.calibration_path = (Path(calibration_path)
@@ -68,6 +69,7 @@ class AutoRepair:
         self.wait_for_quiet = False
         self.attempts = []
         self.current_attempt = None
+        self.last_decision = ''
 
     def _load_calibration(self):
         if self.calibration_path is None:
@@ -145,6 +147,7 @@ class AutoRepair:
         self.wait_for_quiet = False
         self.attempts.clear()
         self.current_attempt = None
+        self.last_decision = 'reset'
 
     def _mark_combat(self, now):
         for attempt in self.attempts:
@@ -216,6 +219,16 @@ class AutoRepair:
             if msg_id == 1023:
                 self.last_attack = now
                 self._mark_combat(now)
+                # Firing can interrupt gold repair without a matching 1073
+                # packet.  The next scheduler pass must judge the request
+                # from the configured post-shot delay, not from stale state.
+                if self.active or self.pending:
+                    self.active = False
+                    self.pending = False
+                    self.wait_for_quiet = True
+                    self.rejected_at = None
+                    self.retry_after = 0.0
+                    self.last_decision = 'interrupted_by_attack'
             elif msg_id == 1070:
                 self.rejected_at = None
                 if (self.current_attempt is None or
@@ -280,6 +293,25 @@ class AutoRepair:
             if self.distance_policy is not None:
                 self.distance_policy.damage(source, now)
             self._mark_combat(self.last_damage)
+            # PirateStorm does not consistently emit a repair-stop response
+            # when incoming damage interrupts an already accepted repair. Do
+            # not remain stuck in active state forever: wait for the configured
+            # quiet window, then start repair again.
+            if self.active:
+                self.active = False
+                self.pending = False
+                self.wait_for_quiet = True
+                self.rejected_at = None
+                self.retry_after = 0.0
+                self.last_decision = 'interrupted_by_damage'
+            elif self.pending:
+                # Damage after the start request invalidates that attempt even
+                # when the game omits both acknowledgement and stop packets.
+                self.pending = False
+                self.wait_for_quiet = True
+                self.rejected_at = None
+                self.retry_after = 0.0
+                self.last_decision = 'pending_interrupted_by_damage'
         if self.last_hp is not None and hp > self.last_hp and (self.pending or self.active):
             self.active = True
             self.pending = False
@@ -304,12 +336,8 @@ class AutoRepair:
         if not hp or (maximum is not None and hp >= maximum):
             return None
         if self.active:
-            if self.retry_interval_ms is not None:
-                return None
-            return self.last_hp_gain + 2.5
+            return self.last_hp_gain + self.ACTIVE_PROGRESS_TIMEOUT
         if self.pending:
-            if self.retry_interval_ms is not None:
-                return None
             return self.last_sent + self.response_timeout
         return max(self.retry_after, self._combat_deadline(time.monotonic()))
 
@@ -333,20 +361,20 @@ class AutoRepair:
                 self.active = self.pending = False
                 return 1071
             return None
-        # In fixed-interval mode only a server event can release the request.
-        if self.retry_interval_ms is not None and (self.pending or self.active):
-            return None
         if self.active:
-            if now - self.last_hp_gain < 2.5:
+            if now - self.last_hp_gain < self.ACTIVE_PROGRESS_TIMEOUT:
                 return None
             self.active = self.pending = False
             self.retry_after = now + 0.10
+            self.last_decision = 'active_without_hp_progress'
             return 1071
         if self.pending and now - self.last_sent < self.response_timeout:
             return None
         if self.pending:
             self.pending = False
+            self.rejected_at = now if self.retry_interval_ms is not None else None
             self.retry_after = now + 0.10
+            self.last_decision = 'response_timeout'
         if now < self._combat_deadline(now):
             return None
         if now < self.retry_after:
@@ -356,8 +384,10 @@ class AutoRepair:
         self.last_sent = now
         self.retry_after = now + self.response_timeout
         self._begin_attempt(now)
+        self.last_decision = 'start_requested'
         return 1070
 
     def send_failed(self):
         self.pending = False
         self.retry_after = time.monotonic() + 1.0
+        self.last_decision = 'send_failed'

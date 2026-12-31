@@ -94,6 +94,9 @@ class GameSession(FinisherMixin):
         self.last_hp: dict[int, int] = {}
         self.hp_seen = {}
         self.in_harbor = None
+        self.map_id: int | None = None
+        self.map_size: tuple[int, int] | None = None
+        self.bonus_wave = 0
         self.arena = Arena()
         self.details = ItemDetails()
         self.expiry_timer = None
@@ -228,6 +231,9 @@ class GameSession(FinisherMixin):
                     self.last_hp.clear()
                     self.hp_seen.clear()
                     self.in_harbor = None
+                    self.map_id = None
+                    self.map_size = None
+                    self.bonus_wave = 0
                     self.arena.close()
                     self.arena = Arena()
                     self.details.close()
@@ -607,7 +613,12 @@ class Relay:
                        group_hash=profile.get('group_hash', ''),
                        repair_revision=profile.get('repair_revision', 0),
                        repair_one_shot=runtime.get(
-                           'repair_one_shot', profile.get('repair_one_shot', False)))
+                           'repair_one_shot', profile.get('repair_one_shot', False)),
+                       map_id=getattr(session, 'map_id', None),
+                       map_size=(list(session.map_size)
+                                 if getattr(session, 'map_size', None) is not None
+                                 else None),
+                       bonus_wave=getattr(session, 'bonus_wave', 0))
         return runtime
 
     def event(self, kind: str, **fields):

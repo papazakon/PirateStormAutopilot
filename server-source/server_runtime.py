@@ -159,16 +159,27 @@ class ServerAutomation:
         with self.keeper.lock:
             self.groups.apply(event)
             was_active = self.repair.active
+            was_pending = self.repair.pending
             if message_id == 1070 and write_mono is not None:
                 self.repair.observe(event, now=write_mono)
             else:
                 self.repair.observe(event)
+            interrupted_by_attack = (
+                direction == 'out' and message_id == 1023 and
+                (was_active or was_pending) and
+                not self.repair.active and not self.repair.pending)
             completed = (self.repair_enabled and self.repair_one_shot and
                          not was_active and self.repair.active)
             if completed:
                 self.repair_enabled = False
                 self.repair_one_shot = False
         self.update_target()
+        if interrupted_by_attack:
+            self.session.relay.event(
+                'repair_interrupted_by_attack', session=self.session.id,
+                uid=self.session.uid, was_active=was_active,
+                was_pending=was_pending,
+                shot_delay_ms=round((self.repair.shot_delay or 0.0) * 1000))
         if (direction == 'out' and message_id == 1108) or (
                 direction == 'in' and message_id in (1107, 1271)):
             with self.keeper.lock:
@@ -185,7 +196,15 @@ class ServerAutomation:
             if now - self.last_rtt_update >= .5:
                 self.repair.set_network_rtt(self.session.upstream_rtt_seconds())
                 self.last_rtt_update = now
+            was_active = self.repair.active
             self.repair.record_health(self.session.player_hp, now, source)
+            interrupted = was_active and not self.repair.active
+        if interrupted:
+            self.session.relay.event(
+                'repair_interrupted_by_damage', session=self.session.id,
+                uid=self.session.uid, hp=self.session.player_hp,
+                max_hp=self.session.player_max_hp,
+                quiet_delay_ms=round(self.repair.manual_quiet_delay * 1000))
         self.repair_changed.set()
 
     def reset_repair_state(self, reason, **fields):
@@ -322,15 +341,41 @@ class ServerAutomation:
                     hp, maximum = self.session.player_hp, self.session.player_max_hp
                     self._report_repair_health(hp, maximum, time.monotonic())
                     with self.keeper.lock:
+                        was_pending = self.repair.pending
+                        was_active = self.repair.active
                         message_id = self.repair.next_message(
                             {'player': {'hp': hp, 'max_hp': maximum}},
                             True, True, self.session.uid is not None)
+                        decision = self.repair.last_decision
+                        timed_out = (was_pending and not self.repair.pending and
+                                     message_id is None and
+                                     decision == 'response_timeout')
                     if message_id is not None:
                         payload = bytes(1) if message_id == 1070 else b''
                         result = await self.session._inject_locked(
                             [(message_id, payload)], 'repair')
                         if not result.get('ok'):
                             self.repair.send_failed()
+                            self.session.relay.warning(
+                                'repair_send_failed', session=self.session.id,
+                                uid=self.session.uid,
+                                error=result.get('error', 'unknown'))
+                        elif message_id == 1070:
+                            self.session.relay.event(
+                                'repair_start_sent', session=self.session.id,
+                                uid=self.session.uid, hp=hp, max_hp=maximum,
+                                quiet_delay_ms=round(
+                                    self.repair.manual_quiet_delay * 1000))
+                        elif message_id == 1071:
+                            self.session.relay.warning(
+                                'repair_stalled_restart', session=self.session.id,
+                                uid=self.session.uid, hp=hp, max_hp=maximum,
+                                reason=decision)
+                    elif timed_out:
+                        self.session.relay.warning(
+                            'repair_response_timeout', session=self.session.id,
+                            uid=self.session.uid, hp=hp, max_hp=maximum,
+                            timeout_ms=round(self.repair.response_timeout * 1000))
                     deadline = self.repair.next_deadline(hp, maximum)
                     if self.repair.retry_interval_ms is not None:
                         snapshot = (hp, maximum)
