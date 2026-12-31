@@ -301,7 +301,7 @@ class AutoRepair:
         return deadline
 
     def next_deadline(self, hp, maximum):
-        if not hp or not maximum or hp >= maximum:
+        if not hp or (maximum is not None and hp >= maximum):
             return None
         if self.active:
             if self.retry_interval_ms is not None:
@@ -320,13 +320,14 @@ class AutoRepair:
             return None
         player = snapshot.get('player') or {}
         hp, maximum = player.get('hp'), player.get('max_hp')
-        if (not isinstance(hp, int) or not isinstance(maximum, int) or
-                maximum <= 0 or hp < 0):
+        if (not isinstance(hp, int) or hp < 0 or
+                (maximum is not None and
+                 (not isinstance(maximum, int) or maximum <= 0))):
             return None
         self.record_health(hp, now)
-        if hp == 0 or hp > maximum:
+        if hp == 0 or (maximum is not None and hp > maximum):
             return None
-        if hp == maximum:
+        if maximum is not None and hp == maximum:
             self.wait_for_quiet = False
             if self.active or self.pending:
                 self.active = self.pending = False

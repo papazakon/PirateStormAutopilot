@@ -99,6 +99,7 @@ class GameSession(FinisherMixin):
         self.expiry_timer = None
         self.player_hp: int | None = None
         self.player_max_hp: int | None = None
+        self.player_hp_seen_at = 0.0
         self.last_forwarded_seq: int | None = None
         self.seq_offset = 0
         self.rule: Rule | None = None
@@ -230,6 +231,7 @@ class GameSession(FinisherMixin):
                     self.details.close()
                     self.details = ItemDetails()
                     self.player_hp = self.player_max_hp = None
+                    self.player_hp_seen_at = 0.0
                     self.seq_offset = 0
                     self.last_forwarded_seq = None
                     self.relay.event('login_frame', session=self.id, uid=self.uid)
@@ -610,6 +612,12 @@ class Relay:
         LOG.info('%s %s', kind, {k: v for k, v in fields.items()
                                   if k not in ('address',)})
 
+    def warning(self, kind: str, **fields):
+        row = {'time': time.time(), 'kind': kind, **fields}
+        self.events.append(row)
+        LOG.warning('%s %s', kind, {k: v for k, v in fields.items()
+                                     if k not in ('address',)})
+
     def find_uid(self, uid: int) -> GameSession:
         matches = [s for s in self.sessions.values() if s.uid == uid and not s.closed]
         if len(matches) != 1:
@@ -824,6 +832,49 @@ class Relay:
                     session.automation.stop_all()
                 self._save_state()
             self._require_state_saved()
+            return 200, {'ok': True, 'session': session.id,
+                         'automation': self._automation_status(session, profile)}
+        if method == 'POST' and path == '/v1/repair/health':
+            data = json.loads(body)
+            uid = int(data['uid'])
+            hp = data.get('hp')
+            maximum = data.get('max_hp')
+            if (type(hp) is not int or type(maximum) is not int or
+                    not 0 <= hp <= maximum or not 0 < maximum <= 100_000_000):
+                raise ValueError('invalid player health')
+            session = self.find_uid(uid)
+            async with session.upstream_lock:
+                if (session.closed or session.id != data.get('session') or
+                        session.uid != uid):
+                    return 409, {'error': 'game session changed'}
+                now = time.monotonic()
+                old_hp, old_maximum = session.player_hp, session.player_max_hp
+                maximum_changed = (old_maximum is not None and
+                                   old_maximum != maximum)
+                if maximum_changed and session.automation is not None:
+                    session.automation.reset_repair_state(
+                        'client_max_hp_changed', previous_max_hp=old_maximum,
+                        current_max_hp=maximum)
+                session.player_max_hp = maximum
+                # Direct game packets remain authoritative during combat. The
+                # desktop heartbeat fills a missing or quiet snapshot, which
+                # repairs parser/order gaps after a ship change without
+                # overwriting a fresher damage packet.
+                if (old_hp is None or maximum_changed or
+                        now - session.player_hp_seen_at >= .75):
+                    session.player_hp = hp
+                    session.player_hp_seen_at = now
+                if session.automation is not None:
+                    session.automation.health_changed(now)
+                changed = ((old_hp, old_maximum) !=
+                           (session.player_hp, session.player_max_hp))
+                if changed:
+                    self.event('repair_health_reconciled', session=session.id,
+                               uid=uid, previous_hp=old_hp,
+                               previous_max_hp=old_maximum,
+                               hp=session.player_hp,
+                               max_hp=session.player_max_hp)
+            profile = self.profile_for(uid)
             return 200, {'ok': True, 'session': session.id,
                          'automation': self._automation_status(session, profile)}
         if method == 'POST' and path == '/v1/repair/config':

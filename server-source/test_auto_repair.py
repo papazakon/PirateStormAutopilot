@@ -42,6 +42,14 @@ class AutoRepairTests(unittest.TestCase):
         self.assertEqual(repair.next_message(
             damaged, True, True, True, now=21.001), 1070)
 
+    def test_known_hp_without_maximum_can_start_repair(self):
+        repair = AutoRepair()
+        snapshot = {'player': {'hp': 34453, 'max_hp': None}}
+        self.assertEqual(repair.next_message(
+            snapshot, True, True, True, now=10.0), 1070)
+        self.assertAlmostEqual(repair.next_deadline(34453, None),
+                               repair.last_sent + repair.response_timeout)
+
 
 if __name__ == '__main__':
     unittest.main()

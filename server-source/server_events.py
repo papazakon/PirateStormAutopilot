@@ -73,6 +73,8 @@ def update_world(session, records, now):
     """Apply the whole batch before deciding whether the selected ship is eligible."""
     changed = set()
     own = False
+    own_hp_in_batch = False
+    own_max_in_batch = False
     repair = getattr(session.automation, 'repair', None)
     distance = getattr(repair, 'distance_policy', None)
     for kind, data in records:
@@ -81,8 +83,15 @@ def update_world(session, records, now):
         if kind in (1107, 1271):
             session.in_harbor = True
             session.selected = None
-            session.player_hp = None
-            session.player_max_hp = None
+            # Login/ship snapshots can contain the fresh HP records before the
+            # harbor marker in the same outer packet.  Discard values from an
+            # older packet, but keep authoritative values already read from
+            # this batch or repair can remain armed forever without max HP.
+            if not own_hp_in_batch:
+                session.player_hp = None
+                session.player_hp_seen_at = 0.0
+            if not own_max_in_batch:
+                session.player_max_hp = None
             session.last_hp.clear()
             session.hp_seen.clear()
             if session.automation is not None:
@@ -111,6 +120,8 @@ def update_world(session, records, now):
                     changed.add(target)
                 if target == session.uid:
                     own = True
+                    own_hp_in_batch |= hp is not None
+                    own_max_in_batch |= maximum is not None
                     old_maximum = session.player_max_hp
                     maximum_changed = (maximum is not None and
                                        old_maximum is not None and
@@ -123,6 +134,7 @@ def update_world(session, records, now):
                         session.player_max_hp = maximum
                     if hp is not None:
                         session.player_hp = hp
+                        session.player_hp_seen_at = now
                         if session.automation is not None:
                             source = int.from_bytes(data[:4], 'big') if kind == 1025 else None
                             session.automation.health_changed(now, source)

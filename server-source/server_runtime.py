@@ -72,6 +72,8 @@ class ServerAutomation:
         self.configured = False
         self.closed = False
         self.last_rtt_update = 0.0
+        self.repair_health_issue = ''
+        self.repair_health_issue_logged_at = 0.0
         self.repair_changed = asyncio.Event()
         self.repair_task = asyncio.create_task(self._repair_loop())
         loop = asyncio.get_running_loop()
@@ -274,7 +276,30 @@ class ServerAutomation:
                 'repair_distance_units': policy.last_distance if policy else None,
                 'repair_damage_delay_ms': policy.last_delay_ms if policy else None,
                 'repair_rtt_ms': round(self.repair.network_rtt * 1000, 3),
+                'repair_health_issue': self.repair_health_issue,
             }
+
+    def _report_repair_health(self, hp, maximum, now):
+        issue = ('missing_hp' if hp is None else
+                 'missing_max_hp' if maximum is None else
+                 'invalid_hp_range' if hp < 0 or hp > maximum else '')
+        previous = self.repair_health_issue
+        self.repair_health_issue = issue
+        if not issue:
+            if previous:
+                self.session.relay.event(
+                    'repair_health_recovered', session=self.session.id,
+                    uid=self.session.uid, previous_issue=previous,
+                    hp=hp, max_hp=maximum)
+            return
+        if (issue != previous or
+                now - self.repair_health_issue_logged_at >= 30.0):
+            self.repair_health_issue_logged_at = now
+            report = getattr(self.session.relay, 'warning',
+                             self.session.relay.event)
+            report('repair_health_incomplete', session=self.session.id,
+                   uid=self.session.uid, issue=issue, hp=hp,
+                   max_hp=maximum, enabled=self.repair_enabled)
 
     def _publish_armed(self):
         if self.configured and not self.closed:
@@ -295,6 +320,7 @@ class ServerAutomation:
                             self.session.closed or self.closed):
                         continue
                     hp, maximum = self.session.player_hp, self.session.player_max_hp
+                    self._report_repair_health(hp, maximum, time.monotonic())
                     with self.keeper.lock:
                         message_id = self.repair.next_message(
                             {'player': {'hp': hp, 'max_hp': maximum}},

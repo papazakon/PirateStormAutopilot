@@ -59,19 +59,20 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health_states(0, make_game_frame(1, 0, raw)),
                          [(7, 200, 300), (7, 180, None), (7, None, 400)])
         update_world(self.s, incoming_records(0, raw), time.monotonic())
-        self.assertEqual((self.s.player_hp, self.s.player_max_hp), (None, None))
+        self.assertEqual((self.s.player_hp, self.s.player_max_hp), (180, 400))
         self.assertTrue(self.s.in_harbor)
 
-    async def test_no_hp_no_repair_then_zero_delay_in_harbor(self):
+    async def test_no_hp_no_repair_then_unknown_max_still_repairs(self):
         self.a.set_repair(True, 0)
         self.assertEqual(self.a.status()['repair_delay_ms'], 0)
-        update_world(self.s, [(1107, b''), (1153, struct.pack('>IIB', 7, 900, 0))], time.monotonic())
+        update_world(self.s, [(1107, b'')], time.monotonic())
         await asyncio.sleep(.01)
         self.assertEqual(self.s.up_writer.sent, [])
-        self.a.observe('out', 1023)
-        update_world(self.s, [(1154, struct.pack('>II', 7, 1000))], time.monotonic())
+        update_world(self.s, [(1153, struct.pack('>IIB', 7, 900, 0))],
+                     time.monotonic())
         await asyncio.wait_for(self.s.up_writer.ready.wait(), .3)
         self.assertEqual(self.s.up_writer.sent[0][1][13:15], struct.pack('>H', 1070))
+        self.a.observe('out', 1023)
         self.a.observe('in', 1072, struct.pack('>BH', 0, 1000))
         await asyncio.sleep(.03)
         self.assertEqual(len(self.s.up_writer.sent), 1)
@@ -134,7 +135,7 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(s.up_writer.sent), 2)
 
     def test_dead_or_inconsistent(self):
-        for h,m in [(0, 100), (100, 90), (200, None), (None, 100)]:
+        for h,m in [(0, 100), (100, 90), (None, 100)]:
             self.assertIsNone(AutoRepair().next_message(
                 {'player': {'hp': h, 'max_hp': m}}, True, True, True))
         self.assertEqual(repair_events(wire_event('in',1073,bytes([5]))), [(1073,5)])
