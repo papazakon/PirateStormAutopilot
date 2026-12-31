@@ -83,6 +83,8 @@ def update_world(session, records, now):
             session.selected = None
             session.last_hp.clear()
             session.hp_seen.clear()
+            if session.automation is not None:
+                session.automation.reset_repair_state('harbor_transition')
             session._cancel_attack_pulse_locked()
             if session.rule:
                 session._retarget_finisher_locked(None)
@@ -107,13 +109,21 @@ def update_world(session, records, now):
                     changed.add(target)
                 if target == session.uid:
                     own = True
+                    old_maximum = session.player_max_hp
+                    maximum_changed = (maximum is not None and
+                                       old_maximum is not None and
+                                       maximum != old_maximum)
+                    if maximum_changed and session.automation is not None:
+                        session.automation.reset_repair_state(
+                            'ship_max_hp_changed', previous_max_hp=old_maximum,
+                            current_max_hp=maximum)
+                    if maximum is not None:
+                        session.player_max_hp = maximum
                     if hp is not None:
                         session.player_hp = hp
                         if session.automation is not None:
                             source = int.from_bytes(data[:4], 'big') if kind == 1025 else None
                             session.automation.health_changed(now, source)
-                    if maximum is not None:
-                        session.player_max_hp = maximum
             if kind == 1025 and len(data) >= 17:
                 source, target = struct.unpack_from('>II', data)
                 if source == session.uid:

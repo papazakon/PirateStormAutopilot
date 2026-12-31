@@ -186,6 +186,18 @@ class ServerAutomation:
             self.repair.record_health(self.session.player_hp, now, source)
         self.repair_changed.set()
 
+    def reset_repair_state(self, reason, **fields):
+        """Forget ship-specific repair state without changing the user setting."""
+        with self.keeper.lock:
+            was_active = self.repair.active
+            was_pending = self.repair.pending
+            self.repair.reset()
+        self.repair_changed.set()
+        self.session.relay.event(
+            'repair_state_reset', session=self.session.id, uid=self.session.uid,
+            reason=reason, was_active=was_active, was_pending=was_pending,
+            **fields)
+
     def _distance_mode(self, enabled, settings=None):
         shot = (settings or {}).get('shot_delay_ms')
         self.repair.shot_delay = None if enabled or shot is None else shot / 1000

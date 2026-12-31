@@ -771,10 +771,18 @@ class Relay:
             if digest != profile.get('group_hash'):
                 profile['groups'] = groups
                 profile['group_hash'] = digest
-                # Indexes may have been reordered or deleted. Never carry an
-                # armed bit onto a different group after a configuration edit.
-                profile['armed'] = {i for i, group in enumerate(groups)
-                                    if group.get('auto_start')}
+                requested = data.get('armed')
+                if requested is None:
+                    # Older clients cannot identify edited/reordered groups.
+                    armed = set()
+                elif not isinstance(requested, list):
+                    raise ValueError('invalid armed groups')
+                else:
+                    armed = {int(i) for i in requested
+                             if type(i) is int and 0 <= i < len(groups)}
+                armed.update(i for i, group in enumerate(groups)
+                             if group.get('auto_start'))
+                profile['armed'] = armed
                 self._save_state()
                 if session.automation is not None:
                     await session.automation.configure(profile)

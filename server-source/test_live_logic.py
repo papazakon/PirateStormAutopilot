@@ -88,6 +88,47 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.09)
         self.assertFalse(self.s.up_writer.sent)
 
+    async def test_ship_change_clears_stale_repair_state(self):
+        self.a.set_repair(True, 0, settings={'retry_interval_ms': 253})
+        update_world(self.s, [(1152, struct.pack('>IBII', 7, 1, 800, 1000))],
+                     time.monotonic())
+        self.a.repair.active = True
+        update_world(self.s, [(1152, struct.pack('>IBII', 7, 1, 900, 1200))],
+                     time.monotonic())
+        self.assertTrue(self.a.repair_enabled)
+        self.assertFalse(self.a.repair.active)
+        await asyncio.wait_for(self.s.up_writer.ready.wait(), .3)
+        self.assertEqual(self.s.up_writer.sent[-1][1][13:15], struct.pack('>H', 1070))
+
+    def test_unchanged_ship_does_not_clear_active_repair(self):
+        self.s.player_max_hp = 1000
+        self.a.repair.active = True
+        update_world(self.s, [(1152, struct.pack('>IBII', 7, 1, 900, 1000))],
+                     time.monotonic())
+        self.assertTrue(self.a.repair.active)
+
+    def test_harbor_transition_clears_stale_repair_state(self):
+        self.a.set_repair(True, 0)
+        self.a.repair.active = True
+        self.a.repair.pending = True
+        update_world(self.s, [(1107, b'')], time.monotonic())
+        self.assertTrue(self.a.repair_enabled)
+        self.assertFalse(self.a.repair.active)
+        self.assertFalse(self.a.repair.pending)
+
+    async def test_finisher_fires_immediately_for_new_selected_target(self):
+        s = self.s
+        s.in_harbor = False
+        s.selected = 41
+        s.last_hp.update({41: 100, 42: 100})
+        s.hp_seen.update({41: time.monotonic(), 42: time.monotonic()})
+        await s.arm(None, 500, 0)
+        self.assertEqual(len(s.up_writer.sent), 1)
+        s.selected = 42
+        s._retarget_finisher_locked(42)
+        await s._maybe_fire_locked(42, s.last_hp[42])
+        self.assertEqual(len(s.up_writer.sent), 2)
+
     def test_dead_or_inconsistent(self):
         for h,m in [(0, 100), (100, 90), (200, None), (None, 100)]:
             self.assertIsNone(AutoRepair().next_message(

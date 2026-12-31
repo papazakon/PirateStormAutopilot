@@ -12,6 +12,14 @@ from server_runtime import ServerAutomation
 
 
 class HealthStateTests(unittest.TestCase):
+    def test_inventory_readiness_requires_completed_configuration(self):
+        state=SimpleNamespace(automation=None,automation_configured=False)
+        self.assertFalse(Relay._automation_status(state,{})['catalog_ready'])
+        state.automation=SimpleNamespace(status=lambda: {'catalog_revision': 10})
+        self.assertFalse(Relay._automation_status(state,{})['catalog_ready'])
+        state.automation_configured=True
+        self.assertTrue(Relay._automation_status(state,{})['catalog_ready'])
+
     def test_player_maximum_packet_is_preserved_without_fake_current_hp(self):
         frame = make_game_frame(1, 1154, struct.pack('>II', 2573996, 48235))
         self.assertEqual(health_states(1154, frame),
@@ -91,6 +99,36 @@ class StatePersistenceTests(unittest.TestCase):
             self.assertTrue(restored['repair_enabled'])
             self.assertTrue(restored['repair_one_shot'])
             self.assertEqual(restored['repair_revision'], 7)
+
+    def test_group_edit_preserves_explicit_active_indices(self):
+        with tempfile.TemporaryDirectory() as folder:
+            relay = self.relay(Path(folder) / 'state.json')
+
+            class Automation:
+                def __init__(self):
+                    self.profiles = []
+
+                async def configure(self, profile):
+                    self.profiles.append(profile)
+
+                def status(self):
+                    return {'armed': [0], 'catalog_revision': 1}
+
+            automation = Automation()
+            session = SimpleNamespace(
+                uid=42, id='fixture', automation=automation,
+                automation_configured=True, closed=False)
+            relay.sessions['fixture'] = session
+            body = json.dumps({
+                'uid': 42,
+                'groups': [{'name': 'Постоянные эффекты', 'actions': []}],
+                'armed': [0],
+            }).encode()
+            status, _payload = asyncio.run(
+                relay._request('POST', '/v1/groups/config', body))
+            self.assertEqual(status, 200)
+            self.assertEqual(relay.profile_for(42)['armed'], {0})
+            self.assertEqual(automation.profiles[-1]['armed'], {0})
 
 
 class ConfigurationGateTests(unittest.IsolatedAsyncioTestCase):
