@@ -81,6 +81,8 @@ def update_world(session, records, now):
         if kind in (1107, 1271):
             session.in_harbor = True
             session.selected = None
+            session.player_hp = None
+            session.player_max_hp = None
             session.last_hp.clear()
             session.hp_seen.clear()
             if session.automation is not None:

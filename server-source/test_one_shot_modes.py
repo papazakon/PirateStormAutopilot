@@ -34,6 +34,23 @@ class FakeRelay:
 
 
 class OneShotFinisherTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reconfigure_keeps_current_target_already_fired(self):
+        relay = FakeRelay()
+        session = GameSession(relay, 'test', None, None)
+        session.uid = 7
+        session.in_harbor = False
+        session.selected = 42
+        session.last_hp[42] = 500
+        session.up_writer = FakeWriter()
+        session.last_forwarded_seq = 10
+
+        await session.arm(None, 1000, 0, rocket_id=59)
+        self.assertEqual(len(session.up_writer.blocks), 1)
+        await session.arm(None, 1200, 0, rocket_id=59)
+        self.assertEqual(len(session.up_writer.blocks), 1)
+        self.assertEqual(session.rule.fired_target, 42)
+        await session.cancel()
+
     async def test_first_confirmed_attack_clears_rule_without_pulse(self):
         relay = FakeRelay()
         session = GameSession(relay, 'test', None, None)

@@ -21,6 +21,7 @@ else:
 CATALOG = ({('order', ident) for ident in ORDER_NAMES} |
            {('item', ident) for ident in ITEM_IDS})
 HIT_EFFECTS = {82: {7}, 119: {53}}
+ARENA_TARGET_ITEMS = frozenset(ROCKET_IDS) | {119}
 LOG = logging.getLogger('ps-game-relay.arena')
 
 
@@ -45,6 +46,7 @@ class Arena:
         self.legacy = True
         self.quantity = None
         self._counter_retries = []
+        self.last_timeout = None
 
     def close(self):
         if self.timer:
@@ -74,32 +76,39 @@ class Arena:
                 (kind == 'item' and ident in ITEM_IDS)):
             raise ValueError('invalid arena action')
         delay, retries = data.get('delay_ms', 0), data.get('retries', 0)
-        if (type(delay) is not int or not 0 <= delay <= 10000 or
+        if (type(delay) is not int or not 0 <= delay <= 60000 or
                 type(retries) is not int or not 0 <= retries <= 10):
             raise ValueError('invalid arena timing')
         supplied = data.get('series_profile')
         self.legacy = supplied is None
         if supplied is None:
             profile = new_arena_profile()
-            profile.update(series=False, counter=False, gap_ms=3000,
-                           step_retries=0)
+            profile['steps'] = [dict(profile['steps'][0], kind=kind, id=ident,
+                                     delay_ms=delay)]
+            profile.update(counter=False, step_retries=retries)
         else:
             profile = dict(supplied)
-        profile.update(first=[kind, ident], delay_ms=delay, retries=retries)
         profile = check_arena_profile(profile, CATALOG)
+        targeted = ({('item', value) for value in ARENA_TARGET_ITEMS} |
+                    {('order', value) for value in ORDER_NEEDS_TARGET})
+        for row in profile['steps']:
+            if (row['kind'], row['id']) not in targeted:
+                row['guard'] = False
+                row['radius'] = None
 
         self.close()
         self.delay_ms, self.retries = delay, retries
         self.attempt = self.episode = 0
         self.reason = None
-        self.action = kind, ident
-        self.runner = ArenaSeries(profile, CATALOG)
+        self.action = tuple(profile['steps'][0][key] for key in ('kind', 'id'))
+        self.runner = ArenaSeries(profile, CATALOG, targeted)
         self.enabled = data['enabled'] is True
         self.single = data.get('single') is not False
         self.players_only = data.get('players_only') is not False
         self.revision = revision
         self.result = 'ready' if self.enabled else 'off'
         self.last_hit = self.source = None
+        self.last_timeout = None
         return self.status()
 
     def status(self):
@@ -114,6 +123,7 @@ class Arena:
             series_index=(runner.index if runner and runner.target is not None else None),
             series_target=(runner.target if runner else None),
             waiting_protection=bool(runner and runner.waiting),
+            last_timeout=self.last_timeout,
         )
 
     def _finish(self, session, result, **fields):
@@ -129,12 +139,10 @@ class Arena:
                     self.runner.reserved(moment * 1000))
 
     def other_send(self, session, kind, payload):
-        runner = self.runner
-        if not runner or runner.pending is None or kind not in (1130, 1579):
-            return
-        key = ('item' if kind == 1130 else 'order', int.from_bytes(payload, 'big'))
-        if key == runner.rows[runner.index][:2]:
-            self._finish(session, 'cancelled', cause='overlapping_action')
+        # Manual actions outside the optional reserve remain valid. Their
+        # accepted packet updates the shared group clock, and the next arena
+        # step is deferred to that authoritative clock instead of cancelling.
+        return
 
     def _movement(self, session, kind, body, now):
         if kind in (1107, 1271):
@@ -173,21 +181,20 @@ class Arena:
         if not 0 <= slot < len(runner.rows):
             return now * 1000, now * 1000, False
         kind, ident = runner.rows[slot][:2]
-        if kind == 'item':
-            global_wall = getattr(groups, 'item_global_until', 0.0)
-            accepted = getattr(groups, 'item_accepted_mono', None)
-            state = getattr(groups, 'inventory', {}).get(ident, {})
-        else:
-            global_wall = getattr(groups, 'server_global_until', 0.0)
-            accepted = getattr(groups, 'accepted_global_send_mono', None)
-            state = getattr(groups, 'orders', {}).get(ident, {})
+        state = (getattr(groups, 'inventory', {}).get(ident, {}) if kind == 'item'
+                 else getattr(groups, 'orders', {}).get(ident, {}))
         wall_now = time.time()
-        global_at = now + max(0.0, global_wall - wall_now)
-        if type(accepted) in (int, float) and isfinite(accepted):
-            global_at = max(global_at, accepted + runner.profile['gap_ms'] / 1000)
+        global_walls = (getattr(groups, 'item_global_until', 0.0),
+                        getattr(groups, 'server_global_until', 0.0))
+        global_at = now + max(0.0, max(global_walls) - wall_now)
+        for accepted in (getattr(groups, 'item_accepted_mono', None),
+                         getattr(groups, 'accepted_global_send_mono', None)):
+            if type(accepted) in (int, float) and isfinite(accepted):
+                global_at = max(global_at, accepted + runner.profile['gap_ms'] / 1000)
         personal_wall = state.get('cooldown_until', 0.0)
         personal_at = now + max(0.0, personal_wall - wall_now)
-        missing = kind == 'item' and state.get('qty') == 0
+        missing = ((kind == 'item' and state.get('qty') == 0) or
+                   (kind == 'order' and state.get('unlocked') is False))
         return global_at * 1000, personal_at * 1000, missing
 
     def _ready_at(self, session, now, index=None):
@@ -225,20 +232,21 @@ class Arena:
         runner = self.runner
         if not runner or runner.pending is None:
             return False
-        serial, target = runner.pending, runner.target
-        next_ready = (self._ready_at(session, now, runner.index + 1)
-                      if result == 'refused' and runner.index == 0 else None)
-        if not runner.resolve(now * 1000, serial, target, result, next_ready):
+        serial, target, slot = runner.pending, runner.target, runner.index
+        action, attempt, sent = runner.current[:2], runner.tries, runner.sent
+        outcome = runner.resolve(now * 1000, serial, target, result)
+        if not outcome:
             return False
         self.reason = reason
-        self.result = ('retry' if result == 'refused' and runner.target is not None
-                       else 'refused' if result == 'refused'
-                       else 'accepted')
-        self._log(session, result, slot=runner.index, reason=reason)
+        self.result = ('retry' if outcome == 'retry' else
+                       'refused' if result == 'refused' else 'accepted')
+        self._log(session, result, slot=slot, reason=reason, target=target,
+                  step_action=action, step_attempt=attempt,
+                  sent_mono_ms=round(sent, 3) if sent is not None else None,
+                  elapsed_ms=round(now * 1000 - sent, 3) if sent is not None else None,
+                  outcome=outcome)
         if runner.target is None:
-            terminal = ('completed' if runner.profile['series'] else
-                        'refused' if result == 'refused' else 'accepted')
-            self._finish(session, terminal, reason=reason)
+            self._finish(session, 'completed', reason=reason)
         return True
 
     def _response(self, session, kind, body, now):
@@ -359,7 +367,7 @@ class Arena:
     async def _send_cast(self, session, event, now):
         kind, ident = event['action']
         target = event['target']
-        targeted = ident in (ROCKET_IDS if kind == 'item' else ORDER_NEEDS_TARGET)
+        targeted = ident in (ARENA_TARGET_ITEMS if kind == 'item' else ORDER_NEEDS_TARGET)
         if (session.closed or session.in_harbor is not False or session.player_hp == 0 or
                 (targeted and session.last_hp.get(target) == 0)):
             self._finish(session, 'cancelled', cause='unavailable')
@@ -404,51 +412,50 @@ class Arena:
             return
         available = (not session.closed and session.in_harbor is False and
                      session.player_hp != 0 and session.last_hp.get(runner.target, 1) != 0)
-        actions = []
-        if (runner.profile['series'] and runner.index == 0 and runner.pending is None
-                and runner.deadline is not None
-                and now * 1000 >= runner.deadline):
-            global_at, personal_at, missing = self._timing(session, now, 0)
-            due = now * 1000
-            reason = None
-            if global_at > due + .001:
-                reason = 'opening_global_gate'
-                due = self._ready_at(session, now, 1)
-            elif missing or personal_at > due + .001:
-                reason = 'opening_unavailable'
-                # The unavailable opening action does not start a new global
-                # gate. Use only the remembered deadline for the next step.
-                due = self._ready_at(session, now, 1)
-            if reason:
-                actions.extend(runner.skip_opening(
-                    now * 1000, due, reason, ammo=True))
-        actions.extend(runner.advance(
-            now * 1000,
-            distance=self._distance(session, runner.target, now),
-            effects=self._effect_snapshot(runner.target),
-            ammo=True,
-            available=available,
-            ready_at=self._ready_at(session, now),
-            player=runner.target in self.players,
-        ))
-        actions.extend(self._counter_retries)
+        queued = self._counter_retries
         self._counter_retries = []
-        for event in actions:
-            if event['event'] == 'cast':
-                if not await self._send_cast(session, event, now):
-                    return
-            elif event['event'] == 'counter':
-                if not await self._send_counter(session, event):
-                    self._finish(session, 'failed')
-                    return
-            else:
-                self._log(session, 'series_' + event['event'],
-                          slot=event.get('slot'), reason=event.get('reason'))
+        cycles = 0
+        while runner.target is not None and cycles <= len(runner.rows) + 2:
+            cycles += 1
+            global_at, personal_at, missing = self._timing(session, now)
+            actions = queued or runner.advance(
+                now * 1000,
+                distance=self._distance(session, runner.target, now),
+                effects=self._effect_snapshot(runner.target),
+                ammo=True,
+                available=available,
+                ready_at=global_at,
+                personal_ready_at=personal_at,
+                missing=missing,
+                player=runner.target in self.players,
+            )
+            queued = []
+            if not actions:
+                break
+            for event in actions:
+                name = event['event']
+                if name == 'cast':
+                    if not await self._send_cast(session, event, now):
+                        return
+                elif name == 'counter':
+                    if not await self._send_counter(session, event):
+                        self._finish(session, 'failed')
+                        return
+                else:
+                    fields = {key: value for key, value in event.items()
+                              if key not in ('event', 'at')}
+                    if 'action' in fields:
+                        fields['step_action'] = fields.pop('action')
+                    if 'attempt' in fields:
+                        fields['step_attempt'] = fields.pop('attempt')
+                    if name == 'timeout':
+                        self.last_timeout = dict(fields, episode=self.episode)
+                    self._log(session, 'series_' + name, **fields)
+            if runner.pending is not None or any(
+                    event['event'] in ('cast', 'counter') for event in actions):
+                break
         if runner.target is None:
-            terminal = ('timeout' if self.legacy and any(
-                        event['event'] == 'unknown' for event in actions)
-                        else 'completed')
-            self._finish(session, terminal)
+            self._finish(session, 'completed')
             return
         self.result = 'series_wait' if runner.waiting else self.result
         self._schedule(session)

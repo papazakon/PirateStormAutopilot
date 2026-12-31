@@ -59,7 +59,7 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health_states(0, make_game_frame(1, 0, raw)),
                          [(7, 200, 300), (7, 180, None), (7, None, 400)])
         update_world(self.s, incoming_records(0, raw), time.monotonic())
-        self.assertEqual((self.s.player_hp, self.s.player_max_hp), (180, 400))
+        self.assertEqual((self.s.player_hp, self.s.player_max_hp), (None, None))
         self.assertTrue(self.s.in_harbor)
 
     async def test_no_hp_no_repair_then_zero_delay_in_harbor(self):
@@ -109,12 +109,16 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
 
     def test_harbor_transition_clears_stale_repair_state(self):
         self.a.set_repair(True, 0)
+        self.s.player_hp = 700
+        self.s.player_max_hp = 1000
         self.a.repair.active = True
         self.a.repair.pending = True
         update_world(self.s, [(1107, b'')], time.monotonic())
         self.assertTrue(self.a.repair_enabled)
         self.assertFalse(self.a.repair.active)
         self.assertFalse(self.a.repair.pending)
+        self.assertIsNone(self.s.player_hp)
+        self.assertIsNone(self.s.player_max_hp)
 
     async def test_finisher_fires_immediately_for_new_selected_target(self):
         s = self.s

@@ -81,6 +81,7 @@ class FinisherMixin:
         if rocket_id is not None and rocket_id not in ROCKET_IDS:
             raise ValueError('invalid rocket')
         async with self.upstream_lock:
+            previous = self.rule
             self._cancel_attack_pulse_locked()
             # The proxied game socket is the authoritative source of selection.
             # The control channel's target is only an optional initial hint.
@@ -88,6 +89,14 @@ class FinisherMixin:
             self.rule = Rule(current_target, threshold,
                              time.monotonic() + ttl if ttl > 0 else None,
                              order_id, rocket_id, bool(one_shot))
+            if previous is not None and previous.target == current_target:
+                # Reconfiguring an armed rule must not repeat an action that
+                # was already sent for the currently selected target.
+                self.rule.fired_target = previous.fired_target
+                self.rule.last_fired_at = previous.last_fired_at
+                if one_shot and previous.one_shot:
+                    self.rule.pending_target = previous.pending_target
+                    self.rule.pending_since = previous.pending_since
             if self.expiry_timer:
                 self.expiry_timer.cancel()
             if ttl > 0:

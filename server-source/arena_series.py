@@ -1,82 +1,134 @@
-"""Native match rules and offline preview. Times are monotonic milliseconds.
-
-The game owns combat resolution. A cast result must refer to the issued turn
-and the original opponent. The scheduler has no networking or input hooks.
-"""
+"""Deterministic arena sequence scheduler. All times are monotonic milliseconds."""
 
 from math import isfinite
+
+MIN_GAP_MS = 801
+DEFAULT_RESULT_TIMEOUT_MS = 500
+PROTECTION_EFFECTS = frozenset((1, 6))
+
+
+def _step(kind, ident, delay_ms, guard=False, radius=None, opening="wait"):
+    return {"kind": kind, "id": ident, "delay_ms": delay_ms,
+            "guard": guard, "radius": radius, "opening": opening}
 
 
 def new_arena_profile():
     return {
-        "first": ["item", 46],
-        "delay_ms": 0,
-        "retries": 0,
+        "schema": 2,
+        "gap_ms": MIN_GAP_MS,
+        "result_timeout_ms": DEFAULT_RESULT_TIMEOUT_MS,
         "step_retries": 10,
-        "gap_ms": 800,
         "reserve": False,
-        "reserve_ms": 800,
         "counter": False,
-        "series": True,
-        "radius": 110,
-        "steps": [["item", i, 3000, True, True] for i in (59, 82, 119)],
+        "steps": [
+            _step("item", 46, 0, False, None, "skip"),
+            _step("item", 59, MIN_GAP_MS, True),
+            _step("item", 82, 3000, True),
+            _step("item", 119, 3000, True, 110),
+        ],
+    }
+
+
+def _migrate(profile):
+    """Convert profiles written by builds up to 2026.12.30.18."""
+    if type(profile) is not dict:
+        raise ValueError("Неверный формат профиля")
+    expected = new_arena_profile()
+    v2_keys = set(expected) - {"schema"}
+    if v2_keys.issubset(profile) and all(
+            type(row) is dict for row in profile.get("steps", ())):
+        if profile.get("schema") == 2:
+            return {key: profile[key] for key in expected}
+        # Builds .19-.22 accidentally migrated a disabled legacy series to
+        # one row. Restore the documented default once, then schema 2 keeps
+        # an intentionally shortened list unchanged.
+        migrated = expected
+        for key in v2_keys - {"steps"}:
+            migrated[key] = profile[key]
+        if len(profile["steps"]) > 1:
+            migrated["steps"] = profile["steps"]
+        return migrated
+    if "first" not in profile or "steps" not in profile:
+        raise ValueError("Неверный формат профиля")
+    old_steps, first = profile.get("steps"), profile.get("first")
+    if type(first) is not list or len(first) < 2 or type(old_steps) is not list:
+        raise ValueError("Неверный формат профиля")
+    gap = max(MIN_GAP_MS, int(profile.get("gap_ms", MIN_GAP_MS)))
+    rows = [_step(first[0], first[1], int(profile.get("delay_ms", 0)),
+                  False, None, "skip")]
+    previous_delay = gap
+    radius = int(profile.get("radius", 110))
+    for old in old_steps:
+        if type(old) is not list or len(old) < 2:
+            raise ValueError("Неверный формат профиля")
+        kind, ident = old[:2]
+        guard = bool(old[3] or old[4]) if len(old) >= 5 else False
+        rows.append(_step(kind, ident, previous_delay, guard,
+                          radius if (kind, ident) == ("item", 119) else None))
+        if len(old) >= 3 and type(old[2]) is int:
+            previous_delay = max(gap, old[2])
+    return {
+        "schema": 2,
+        "gap_ms": gap,
+        "result_timeout_ms": DEFAULT_RESULT_TIMEOUT_MS,
+        "step_retries": int(profile.get("step_retries", profile.get("retries", 0))),
+        "reserve": bool(profile.get("reserve", False)),
+        "counter": bool(profile.get("counter", False)),
+        "steps": rows,
     }
 
 
 def check_arena_profile(profile, catalog):
-    """Validate before replacing a saved profile or starting a match."""
-    expected = new_arena_profile()
-    if type(profile) is not dict or set(profile) != set(expected):
+    """Migrate, validate and detach an arena profile before it becomes live."""
+    profile = _migrate(profile)
+    expected = set(new_arena_profile())
+    if set(profile) != expected:
         raise ValueError("Неверный формат профиля")
-    for key, low, high in [
-        ("delay_ms", 0, 10000),
-        ("retries", 0, 10),
-        ("step_retries", 0, 10),
-        ("gap_ms", 1, 10000),
-        ("reserve_ms", 0, 10000),
-        ("radius", 1, 110),
-    ]:
-        n = profile[key]
-        if type(n) is not int or not low <= n <= high:
+    if profile["schema"] != 2:
+        raise ValueError("Неверная версия профиля")
+    for key, low, high in (("gap_ms", MIN_GAP_MS, 10000),
+                           ("result_timeout_ms", 50, 10000),
+                           ("step_retries", 0, 10)):
+        value = profile[key]
+        if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{key} · от {low} до {high}")
-    if any(type(profile[k]) is not bool for k in ("reserve", "counter", "series")):
+    if any(type(profile[key]) is not bool for key in ("reserve", "counter")):
         raise ValueError("Некорректный переключатель")
-    if type(profile["steps"]) is not list or len(profile["steps"]) > 20:
-        raise ValueError("Допустимо до 20 дополнительных действий")
-    for i, row in enumerate([profile["first"], *profile["steps"]]):
-        if (
-            type(row) is not list
-            or len(row) != (5 if i else 2)
-            or row[0] not in ("item", "order")
-            or type(row[1]) is not int
-            or tuple(row[:2]) not in catalog
-        ):
-            raise ValueError(f"Неизвестное действие · {i + 1}")
-        if i and (type(row[2]) is not int or not 0 <= row[2] <= 60000):
-            raise ValueError("Интервал после попадания · от 0 до 60000 мс")
-        if i and (type(row[3]) is not bool or type(row[4]) is not bool):
-            raise ValueError("Ожидание защиты задается для каждого шага")
-    return {
-        **profile,
-        "first": list(profile["first"]),
-        "steps": [list(row) for row in profile["steps"]],
-    }
+    steps = profile["steps"]
+    if type(steps) is not list or not 1 <= len(steps) <= 20:
+        raise ValueError("В последовательности должно быть от 1 до 20 действий")
+    clean = []
+    fields = {"kind", "id", "delay_ms", "guard", "radius", "opening"}
+    for index, row in enumerate(steps):
+        if type(row) is not dict or set(row) != fields:
+            raise ValueError(f"Неверный формат действия · {index + 1}")
+        kind, ident = row["kind"], row["id"]
+        if kind not in ("item", "order") or type(ident) is not int or (kind, ident) not in catalog:
+            raise ValueError(f"Неизвестное действие · {index + 1}")
+        delay = row["delay_ms"]
+        if type(delay) is not int or not 0 <= delay <= 60000:
+            raise ValueError("Задержка действия · от 0 до 60000 мс")
+        if index and delay < profile["gap_ms"]:
+            delay = profile["gap_ms"]
+        guard, radius, opening = row["guard"], row["radius"], row["opening"]
+        if type(guard) is not bool or opening not in ("skip", "wait"):
+            raise ValueError("Некорректные параметры действия")
+        if radius is not None and (type(radius) is not int or not 1 <= radius <= 10000):
+            raise ValueError("Радиус · от 1 до 10000")
+        clean.append(_step(kind, ident, delay, guard, radius,
+                           opening if index == 0 else "wait"))
+    return {key: profile[key] for key in expected - {"steps"}} | {"steps": clean}
 
 
 class ArenaSeries:
-    """One match participant, one run per armed first attack.
+    """One run of the user-defined response sequence."""
 
-    Call advance after resolving all outcomes at this timestamp.
-    Resolution is authoritative, distinct from item consumption. A missing
-    result skips forward at the short deadline, never retries the same action.
-    """
-
-    def __init__(self, profile, catalog):
-        self.profile = p = check_arena_profile(profile, catalog)
-        self.rows = [
-            (p["first"][0], p["first"][1], p["gap_ms"], False, False),
-            *(tuple(row) for row in p["steps"] if p["series"]),
-        ]
+    def __init__(self, profile, catalog, impact_actions=()):
+        self.profile = check_arena_profile(profile, catalog)
+        self.rows = [(row["kind"], row["id"], row["delay_ms"], row["guard"],
+                      row["radius"], row["opening"])
+                     for row in self.profile["steps"]]
+        self.impact_actions = frozenset(impact_actions)
         self.serial = 0
         self.stop()
 
@@ -85,32 +137,39 @@ class ArenaSeries:
         self.index = self.tries = 0
         self.started = self.sent = None
         self.waiting = self.counter_done = False
-        self.shot = None
         self.until = None
+        self.accepted = False
+        self.bypass_global_once = False
+        self.shot = None
 
     def begin(self, now, attacker):
         if self.target is not None or not attacker:
             return []
-        self.target = attacker
-        self.started = now
-        self.deadline = now + self.profile["delay_ms"]
+        self.target, self.started = attacker, now
+        self.deadline = now + self.rows[0][2]
         return []
 
+    @property
+    def current(self):
+        return self.rows[self.index] if self.target is not None and self.index < len(self.rows) else None
+
     def reserved(self, now):
-        """For the match's shared manual, group and hotkey order dispatcher."""
-        if not self.profile["reserve"] or not self.profile["reserve_ms"] or self.deadline is None:
+        if not self.profile["reserve"] or self.deadline is None:
             return False
-        if self.waiting:
-            return (
-                self.until is not None
-                and self.until - self.profile["reserve_ms"] <= now < self.until
-            )
-        if self.pending is not None and self.index + 1 == len(self.rows):
+        if self.waiting and self.until is None:
             return False
-        return self.deadline - self.profile["reserve_ms"] <= now <= self.deadline
+        if self.pending is not None:
+            return self.index + 1 < len(self.rows)
+        due = self.until if self.waiting and self.until is not None else self.deadline
+        return due - self.profile["gap_ms"] <= now <= due
+
+    def defer(self, due):
+        if self.pending is None and self.deadline is not None:
+            self.deadline = max(self.deadline, due)
 
     def _next(self, due):
         self.pending = None
+        self.accepted = False
         self.waiting = False
         self.until = None
         self.index += 1
@@ -124,189 +183,137 @@ class ArenaSeries:
 
     def _counter(self, now, ammo, attempt):
         self.serial += 1
-        self.shot = {
-            "event": "counter",
-            "at": now,
-            "target": self.target,
-            "ammo": ammo,
-            "serial": self.serial,
-            "attempt": attempt,
-        }
+        self.shot = {"event": "counter", "at": now, "target": self.target,
+                     "ammo": ammo, "serial": self.serial, "attempt": attempt}
         return self.shot.copy()
 
-    def resolve_counter(self, now, serial, target, result):
-        """Only an unambiguous rejection of this shot may repeat it."""
-        shot = self.shot
-        if (
-            not shot
-            or serial != shot["serial"]
-            or target != self.target
-            or not shot["at"] <= now < shot["at"] + self.profile["gap_ms"]
-            or result not in ("refused", "hit", "miss", "active")
-        ):
+    def _maybe_counter(self, now, ammo):
+        if not self.profile["counter"] or self.counter_done or ammo is None:
             return []
-        if result == "refused" and shot["attempt"] <= self.profile["retries"]:
+        self.counter_done = True
+        return [self._counter(now, ammo, 1)]
+
+    def skip_current(self, now, reason):
+        if self.target is None or self.pending is not None:
+            return []
+        event = {"event": "skip", "at": now, "slot": self.index,
+                 "reason": reason, "action": self.current[:2]}
+        first = self.index == 0
+        actions = [event]
+        if first:
+            actions.extend(self._maybe_counter(now, True))
+        # Create the counter while the attacker is still retained. If the
+        # skipped row is the only row, _next keeps the series alive until the
+        # counter result arrives instead of building a packet with target None.
+        self._next(now)
+        return actions
+
+    def resolve_counter(self, now, serial, target, result):
+        shot = self.shot
+        if not shot or serial != shot["serial"] or target != self.target:
+            return []
+        if result == "refused" and shot["attempt"] <= self.profile["step_retries"]:
             return [self._counter(now, shot["ammo"], shot["attempt"] + 1)]
         self.shot = None
         if self.deadline is None:
             self.stop()
         return []
 
-    def resolve(self, now, serial, target, result, ready_at=None):
-        if (
-            self.pending is None
-            or serial != self.pending
-            or target != self.target
-            or not self.sent <= now <= self.deadline
-        ):
+    def resolve(self, now, serial, target, result):
+        if self.pending is None or serial != self.pending or target != self.target:
             return False
-        if result not in ("hit", "miss", "refused", "active"):
+        if result not in ("hit", "miss", "refused", "active", "timeout"):
             return False
-        key = self.rows[self.index][:2]
-        if result == "active" and key in (("item", 59), ("item", 82), ("item", 119)):
-            # An accepted launch alone says nothing about the victim.
-            return False
+        if result == "active" and self.current[:2] in self.impact_actions:
+            self.accepted = True
+            return "pending"
+        sent = self.sent
         self.pending = None
-        retry_limit = self.profile["step_retries"]
-        if result == "refused" and self.index == 0 and self.profile["series"]:
-            # A refused opening defence must not hold the blindness chain.
-            # If another accepted action already owns the shared gate, use
-            # its authoritative deadline. The live caller always supplies
-            # that remembered window; the fallback is only for callers that
-            # have no live cooldown state.
-            fallback = self.sent + self.profile["gap_ms"]
-            known = (
-                ready_at
-                if type(ready_at) in (int, float)
-                and isfinite(ready_at)
-                and ready_at >= now
-                else fallback
-            )
-            self._next(max(now, known))
-        elif (
-            result == "refused"
-            and self.index == 0
-            and self.tries <= self.profile["retries"]
-        ):
-            self.deadline = now
-        elif result == "refused" and self.tries <= retry_limit:
-            # Series actions retry on the shared 800 ms gate so a refusal can
-            # never advance the sequence or collide with the next step.
-            self.deadline = max(now, self.sent + self.profile["gap_ms"])
-        else:
-            delay = self.profile["gap_ms"]
-            if result in ("hit", "active") and self.index:
-                delay = max(delay, self.rows[self.index][2])
-            self._next(max(now, self.sent + delay))
-        return True
+        self.accepted = False
+        if result in ("refused", "timeout"):
+            if self.tries <= self.profile["step_retries"]:
+                self.deadline = now
+                return "retry"
+            self._next(now)
+            self.bypass_global_once = self.target is not None
+            return "skipped" if self.target is not None else "done"
+        if result == "miss":
+            self._next(sent + self.profile["gap_ms"])
+            return "advanced" if self.target is not None else "done"
+        next_delay = (max(self.profile["gap_ms"], self.rows[self.index + 1][2])
+                      if self.index + 1 < len(self.rows) else 0)
+        self._next(sent + next_delay)
+        return "advanced" if self.target is not None else "done"
 
-    def skip_opening(self, now, ready_at, reason="unavailable", ammo=None):
-        """Skip an opening action known to be unavailable before sending it."""
-        if self.target is None or self.index != 0 or self.pending is not None:
-            return []
-        actions = [{"event": "skip", "at": now, "slot": 0, "reason": reason}]
-        if self.profile["counter"] and not self.counter_done and ammo is not None:
-            self.counter_done = True
-            actions.append(self._counter(now, ammo, 1))
-        due = max(now, ready_at)
-        self._next(due)
-        return actions
-
-    def advance(
-        self,
-        now,
-        *,
-        distance=None,
-        effects=None,
-        ammo=None,
-        available=True,
-        ready_at=0,
-        player=True,
-    ):
-        """Supply a fresh snapshot for the original opponent on each change.
-
-        effects maps active protection IDs to expected end times (or None).
-        None instead of a mapping means no reliable snapshot is available.
-        """
+    def advance(self, now, *, distance=None, effects=None, ammo=None, available=True,
+                ready_at=0, personal_ready_at=0, missing=False, player=True):
+        actions = []
         if not available:
             self.stop()
-        actions = []
-        if self.shot and now >= self.shot["at"] + self.profile["gap_ms"]:
-            self.shot = None
-            if self.deadline is None:
-                self.stop()
-        while self.deadline is not None:
-            if self.pending is not None:
-                if now < self.deadline:
-                    break
-                actions.append({"event": "unknown", "at": now, "slot": self.index})
-                self._next(now)
-                continue
-            kind, ident, _, moon, shield = self.rows[self.index]
-            if moon or shield:
-                protection = [
-                    effects[k]
-                    for k, watched in ((1, moon), (6, shield))
-                    if watched and effects is not None and k in effects
-                ]
-                if effects is None or protection:
-                    self.waiting = True
-                    self.until = None
-                    if protection:
-                        # Discard the long post-hit pause but respect the minimum spacing.
-                        if self.sent is not None:
-                            self.deadline = self.sent + self.profile["gap_ms"]
-                        if all(type(t) is int for t in protection):
-                            self.until = max(self.deadline, ready_at, *protection)
-                    break
-                self.waiting = False
-                self.until = None
-            self.deadline = max(self.deadline, ready_at)
+            return actions
+        if self.shot and now >= self.shot["at"] + self.profile["result_timeout_ms"]:
+            shot = self.shot.copy()
+            actions.append({"event": "counter_timeout", "at": now,
+                            "target": shot["target"], "attempt": shot["attempt"],
+                            "elapsed_ms": now - shot["at"]})
+            actions.extend(self.resolve_counter(now, shot["serial"], shot["target"], "refused"))
+        if self.target is None or self.deadline is None:
+            return actions
+        if self.pending is not None:
             if now < self.deadline:
-                break
-            if (kind, ident) == ("item", 119) and (
-                not player
-                or type(distance) not in (int, float)
-                or not 0 <= distance <= self.profile["radius"]
-                or not isfinite(distance)
-            ):
-                actions.append(
-                    {
-                        "event": "skip",
-                        "at": now,
-                        "slot": self.index,
-                        "reason": "radius" if player else "npc",
-                    }
-                )
-                self._next(now)
-                continue
-            self.serial += 1
-            self.pending = self.serial
-            self.sent = now
-            self.deadline = now + self.profile["gap_ms"]
-            self.tries += 1
-            actions.append(
-                {
-                    "event": "cast",
-                    "at": now,
-                    "slot": self.index,
-                    "action": (kind, ident),
-                    "serial": self.serial,
-                    "target": self.target,
-                    "attempt": self.tries,
-                }
-            )
-            if self.index == 0 and self.profile["counter"] and not self.counter_done:
-                self.counter_done = True
-                if ammo is not None:
-                    actions.append(self._counter(now, ammo, 1))
-            break
+                return actions
+            serial, target, sent, slot, attempt = self.pending, self.target, self.sent, self.index, self.tries
+            actions.append({"event": "timeout", "at": now, "slot": slot,
+                            "action": self.current[:2], "serial": serial,
+                            "target": target, "attempt": attempt, "sent_at": sent,
+                            "elapsed_ms": now - sent,
+                            "timeout_ms": self.profile["result_timeout_ms"]})
+            self.resolve(now, serial, target, "timeout")
+            return actions
+        if now < self.deadline:
+            return actions
+
+        kind, ident, _delay, guard, radius, opening = self.current
+        if missing or personal_ready_at > now + .001:
+            return self.skip_current(now, "missing" if missing else "personal_cooldown")
+        active = [] if effects is not None else [None]
+        if guard and effects is not None:
+            active = [effects[e] for e in PROTECTION_EFFECTS if e in effects]
+        if guard and active:
+            self.waiting = True
+            known = [v for v in active if type(v) in (int, float) and isfinite(v)]
+            self.until = max(known) if known and len(known) == len(active) else None
+            if self.until is not None:
+                self.deadline = max(self.deadline, self.until, ready_at)
+            return actions
+        self.waiting = False
+        self.until = None
+        if ready_at > now + .001 and not self.bypass_global_once:
+            if self.index == 0 and opening == "skip":
+                return self.skip_current(now, "global_cooldown")
+            self.deadline = max(self.deadline, ready_at)
+            return actions
+        if radius is not None and (not player or type(distance) not in (int, float)
+                                   or not isfinite(distance) or not 0 <= distance <= radius):
+            return self.skip_current(now, "radius" if player else "npc")
+
+        self.serial += 1
+        self.bypass_global_once = False
+        self.pending, self.sent = self.serial, now
+        self.deadline = now + self.profile["result_timeout_ms"]
+        self.tries += 1
+        actions.append({"event": "cast", "at": now, "slot": self.index,
+                        "action": (kind, ident), "serial": self.serial,
+                        "target": self.target, "attempt": self.tries})
+        if self.index == 0:
+            actions.extend(self._maybe_counter(now, ammo))
         return actions
 
     @property
     def wake_at(self):
-        step = None if self.waiting else self.deadline
-        if self.shot is None:
-            return step
-        timeout = self.shot["at"] + self.profile["gap_ms"]
-        return min(step, timeout) if step is not None else timeout
+        step = None if self.waiting and self.until is None else self.deadline
+        shot = (self.shot["at"] + self.profile["result_timeout_ms"]
+                if self.shot is not None else None)
+        if step is None:
+            return shot
+        return min(step, shot) if shot is not None else step
