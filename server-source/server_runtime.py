@@ -367,10 +367,14 @@ class ServerAutomation:
                                 quiet_delay_ms=round(
                                     self.repair.manual_quiet_delay * 1000))
                         elif message_id == 1071:
-                            self.session.relay.warning(
-                                'repair_stalled_restart', session=self.session.id,
-                                uid=self.session.uid, hp=hp, max_hp=maximum,
-                                reason=decision)
+                            report = (self.session.relay.event
+                                      if decision == 'full_hp_stop'
+                                      else self.session.relay.warning)
+                            report(
+                                'repair_full_hp' if decision == 'full_hp_stop'
+                                else 'repair_stalled_restart',
+                                session=self.session.id, uid=self.session.uid,
+                                hp=hp, max_hp=maximum, reason=decision)
                     elif timed_out:
                         self.session.relay.warning(
                             'repair_response_timeout', session=self.session.id,

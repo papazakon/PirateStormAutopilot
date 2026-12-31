@@ -359,6 +359,7 @@ class AutoRepair:
             self.wait_for_quiet = False
             if self.active or self.pending:
                 self.active = self.pending = False
+                self.last_decision = 'full_hp_stop'
                 return 1071
             return None
         if self.active:

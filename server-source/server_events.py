@@ -3,36 +3,12 @@ import struct
 
 if __package__:
     from .game_messages import split_messages
+    from .map_state import apply_map_record, bonus_wave_snapshot, map_snapshot
 else:
     from game_messages import split_messages
+    from map_state import apply_map_record, bonus_wave_snapshot, map_snapshot
 
 HP_TYPES = {1012, 1025, 1152, 1153, 1154}
-
-
-def map_snapshot(kind, data):
-    """Read the authoritative map header carried by message 1010."""
-    if kind != 1010 or len(data) < 9:
-        return None
-    map_id, map_type, width, height, count = struct.unpack_from('>hBhhH', data)
-    if not (0 <= map_id < 2000 and 0 <= map_type < 10 and
-            1000 <= width <= 30_000 and 1000 <= height <= 30_000 and
-            count <= 300):
-        return None
-    return map_id, width, height
-
-
-def bonus_wave_snapshot(kind, data):
-    """Read the Snowy Ballad wave marker carried by message 1197."""
-    if kind != 1197 or len(data) < 3:
-        return None
-    wave, count = struct.unpack_from('>BH', data)
-    if not (1 <= wave <= 100 and count <= 100 and
-            len(data) >= 3 + count * 4):
-        return None
-    if not all(data[3 + i * 4:5 + i * 4] == b'\x04\x08'
-               for i in range(count)):
-        return None
-    return wave
 
 
 def health_states(
@@ -104,23 +80,7 @@ def update_world(session, records, now):
     repair = getattr(session.automation, 'repair', None)
     distance = getattr(repair, 'distance_policy', None)
     for kind, data in records:
-        current_map = map_snapshot(kind, data)
-        if current_map is not None:
-            map_id, width, height = current_map
-            if session.map_id != map_id or session.map_size != (width, height):
-                session.map_id = map_id
-                session.map_size = width, height
-                session.bonus_wave = 0
-                session.relay.event(
-                    'map_state', session=session.id, uid=session.uid,
-                    map_id=map_id, width=width, height=height)
-        wave = bonus_wave_snapshot(kind, data)
-        if wave is not None and session.map_id == 13:
-            if session.bonus_wave != wave:
-                session.bonus_wave = wave
-                session.relay.event(
-                    'bonus_wave_state', session=session.id, uid=session.uid,
-                    map_id=13, wave=wave)
+        apply_map_record(session, kind, data)
         if distance is not None and kind in (1010, 1012, 1014, 1015, 1107, 1271):
             distance.movement(session.uid, kind, data, now)
         if kind in (1107, 1271):

@@ -138,6 +138,7 @@ class AutoRepairTests(unittest.TestCase):
             {'player': {'hp': 1000, 'max_hp': 1000}},
             True, True, True, now=10.2), 1071)
         self.assertFalse(repair.active)
+        self.assertEqual(repair.last_decision, 'full_hp_stop')
 
 
 if __name__ == '__main__':
