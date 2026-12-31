@@ -10,6 +10,10 @@ from copy import deepcopy
 
 DEFAULT_AUTOPILOT_SETTINGS = {
     'schema': 1,
+    # Snowy Ballad route policy.  ``fast_center`` keeps combat and loot near
+    # the centre so waves finish quickly.  ``loot_map`` follows productive
+    # chest clusters across the map while combat continues in parallel.
+    'bonus_strategy': 'fast_center',
     # Existing Snowy Ballad timings from the verified client.
     'map_ready_ms': [1000, 1500],
     'target_acquire_ms': [400, 700],
@@ -44,6 +48,7 @@ _RANGES = {
     'chest_pass_distance': (0, 1200),
 }
 AUTOPILOT_RANGE_FIELDS = frozenset(_RANGES)
+AUTOPILOT_BONUS_STRATEGIES = frozenset(('fast_center', 'loot_map'))
 
 
 def _integer(value, low, high, name):
@@ -77,6 +82,11 @@ def normalize_autopilot_settings(value=None):
     if type(schema) is not int or schema != 1:
         raise ValueError('unsupported autopilot settings')
     result = {'schema': 1}
+    strategy = value.get(
+        'bonus_strategy', DEFAULT_AUTOPILOT_SETTINGS['bonus_strategy'])
+    if strategy not in AUTOPILOT_BONUS_STRATEGIES:
+        raise ValueError('invalid autopilot setting: bonus_strategy')
+    result['bonus_strategy'] = strategy
     for name, (low, high) in _RANGES.items():
         result[name] = _range(
             value.get(name, DEFAULT_AUTOPILOT_SETTINGS[name]), low, high, name)
