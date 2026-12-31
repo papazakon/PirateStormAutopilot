@@ -6,9 +6,9 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The published baseline is `2026.12.31.32`. The current source candidate is
-`2026.12.31.33`; `.31` was never published. A candidate is not a release until
-the frozen EXE, `.32 -> .33` transition, commit-pinned manifest and deployed
+The published baseline is `2026.12.31.33`. The current source candidate is
+`2026.12.31.34`; `.31` was never published. A candidate is not a release until
+the frozen EXE, `.33 -> .34` transition, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
@@ -30,6 +30,11 @@ Implemented in the current source:
 - the VPS Snowy planner keeps authoritative NPC, chest, movement, attempt and
   target state. Attack and movement are independent, and their deadlines are
   anchored to the actual game-socket write;
+- Snowy movement uses observed 250 ms movement phases, short central steering
+  legs and bounded route variation. Missing movement confirmation changes the
+  retry phase instead of repeating forever on one rejected slot;
+- the decoded bonus-result record stops VPS actions and transfers reward-dialog
+  handling to the existing desktop completion and reentry flow;
 - explicit finisher rocket rejection can repeat only that rocket even after
   the cannon result closes the one-shot rule. Silence never causes a blind
   consumable retry.
@@ -320,7 +325,7 @@ it performs no login or game request.
 
 The migration is incremental and every step must remain releasable:
 
-1. Keep `2026.12.31.32` as the published behavior baseline.
+1. Keep `2026.12.31.33` as the published behavior baseline.
 2. Introduce pure contracts, layout primitives and live-settings coordination
    behind the existing public methods.
 3. Move the bind router and state/revision handling behind compatibility

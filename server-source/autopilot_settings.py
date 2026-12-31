@@ -12,8 +12,8 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     'schema': 1,
     # Existing Snowy Ballad timings from the verified client.
     'map_ready_ms': [1000, 1500],
-    'target_acquire_ms': [600, 1000],
-    'target_switch_ms': [600, 1000],
+    'target_acquire_ms': [400, 700],
+    'target_switch_ms': [400, 700],
     'attack_retry_ms': [100, 200],
     # New bounded movement policy.  An idle pause is considered only when
     # neither a live target nor a collectible chest needs attention.
@@ -21,7 +21,7 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     'idle_chance_percent': 10,
     # Typical patrol spread around the map centre.  It biases idle movement;
     # it is not a hard boundary for targets or chests.
-    'patrol_radius': [500, 1800],
+    'patrol_radius': [420, 1050],
     # Continue a chest route beyond the pickup point.  This avoids stopping
     # on the edge of the server pickup radius and makes consecutive routes
     # flow into one another instead of producing a rigid stop-start pattern.

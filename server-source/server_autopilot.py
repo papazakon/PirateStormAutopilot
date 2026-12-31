@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import random
 import struct
+from collections import deque
 from dataclasses import dataclass
 
 if __package__:
@@ -21,11 +22,14 @@ else:
 LOOT_GRAPHICS = frozenset((1, 4, 5, 6, 11, 12, 13, 14, 15, 30))
 BONUS_ATTACK_RANGE = 720
 BONUS_FINAL_WAVE = 9
-MOVE_RESPONSE_TIMEOUT = 0.5
+MOVE_RESPONSE_TIMEOUT = 0.43
 MANUAL_MOVE_QUIET = 2.5
 SUPERSEDED_MOVE_GRACE = 3.0
 CHEST_PICKUP_RADIUS = 36.0
 CHEST_CLUSTER_LINK = 220.0
+MOVE_PHASE_SECONDS = 0.250
+MOVE_PHASE_LEAD = 0.010
+CENTRAL_RADIUS_FRACTION = 0.22
 
 
 def validate_autopilot_config(source=None):
@@ -167,8 +171,10 @@ class AutopilotWorld:
         self.move = None
         self.move_confirmation_seq = 0
         self.last_move_confirmation = None
+        self.move_phase_samples = deque(maxlen=80)
         self.npcs = {}
         self.chests = {}
+        self.reward_available = False
         self.generation = 0
         self.attack_abort_seq = 0
         self.last_attack_abort = None
@@ -181,8 +187,10 @@ class AutopilotWorld:
         self.move = None
         self.move_confirmation_seq = 0
         self.last_move_confirmation = None
+        self.move_phase_samples.clear()
         self.npcs.clear()
         self.chests.clear()
+        self.reward_available = False
         self.attack_abort_seq = 0
         self.last_attack_abort = None
         self.generation += 1
@@ -227,6 +235,7 @@ class AutopilotWorld:
             if uid == self.owner_uid:
                 self.position_value = tuple(points[0])
                 self.move = points, now, duration
+                self.move_phase_samples.append(now % MOVE_PHASE_SECONDS)
                 self.move_confirmation_seq += 1
                 self.last_move_confirmation = {
                     'seq': self.move_confirmation_seq,
@@ -281,6 +290,13 @@ class AutopilotWorld:
         if kind == 1067 and len(data) >= 4:
             self.chests.pop(struct.unpack_from('>I', data)[0], None)
             return True
+        if kind == 1186 and self.map_id == 13:
+            # The bonus-result frame contains 1186 immediately before 1187.
+            # The latter has no standalone decoder, while 1186 is a stable
+            # parsed record and is sufficient to hand the visible reward
+            # dialog back to the desktop client.
+            self.reward_available = True
+            return True
         return False
 
 
@@ -304,6 +320,9 @@ class AutopilotPlanner:
         self.move_reason = ''
         self.move_target = None
         self.pending_move = None
+        self.move_response_ms = deque(maxlen=80)
+        self.next_steer_at = 0.0
+        self.steer_sign = 1
         self.superseded_move_goals = []
         self.patrol_goal = None
         self.idle_until = 0.0
@@ -352,6 +371,9 @@ class AutopilotPlanner:
         self.move_reason = ''
         self.move_target = None
         self.pending_move = None
+        self.move_response_ms.clear()
+        self.next_steer_at = 0.0
+        self.steer_sign = 1
         self.superseded_move_goals.clear()
         self.patrol_goal = None
         self.idle_until = 0.0
@@ -369,6 +391,91 @@ class AutopilotPlanner:
     def _clamp(point, size):
         return (round(max(5, min(size[0] - 5, point[0]))),
                 round(max(5, min(size[1] - 5, point[1]))))
+
+    def _central_radius(self, size):
+        """Keep normal Snowy Ballad movement in the productive centre."""
+        configured = self.settings['patrol_radius'][1]
+        return min(configured, min(size) * CENTRAL_RADIUS_FRACTION)
+
+    @classmethod
+    def _project_radius(cls, point, center, radius, size):
+        distance = math.dist(center, point)
+        if distance <= radius or distance <= 0:
+            return cls._clamp(point, size)
+        scale = radius / distance
+        return cls._clamp(
+            (center[0] + (point[0] - center[0]) * scale,
+             center[1] + (point[1] - center[1]) * scale), size)
+
+    def _phase_timing(self, world):
+        """Return the observed movement phase, confidence and response floor."""
+        samples = tuple(world.move_phase_samples)
+        if len(samples) < 6 or len(self.move_response_ms) < 3:
+            return None
+        angles = [value * math.tau / MOVE_PHASE_SECONDS for value in samples]
+        vector_x = sum(math.cos(angle) for angle in angles)
+        vector_y = sum(math.sin(angle) for angle in angles)
+        strength = math.hypot(vector_x, vector_y) / len(angles)
+        if strength < .72:
+            return None
+        phase = (math.atan2(vector_y, vector_x) % math.tau / math.tau *
+                 MOVE_PHASE_SECONDS)
+        ordered = sorted(self.move_response_ms)
+        floor = ordered[min(len(ordered) - 1, max(0, len(ordered) // 10))]
+        return phase, strength, max(.005, min(.180, floor / 1000.0))
+
+    def _movement_phase_ready(self, world, now):
+        timing = self._phase_timing(world)
+        if timing is None:
+            return True
+        incoming_phase, _strength, response_floor = timing
+        target_phase = ((incoming_phase - response_floor - MOVE_PHASE_LEAD) %
+                        MOVE_PHASE_SECONDS)
+        delta = ((now % MOVE_PHASE_SECONDS - target_phase +
+                  MOVE_PHASE_SECONDS / 2) % MOVE_PHASE_SECONDS -
+                 MOVE_PHASE_SECONDS / 2)
+        return abs(delta) <= .018
+
+    def _steering_waypoint(self, pos, goal, center, size, reason,
+                           allow_edges=False):
+        """Turn one useful route into short, efficient, non-linear legs."""
+        distance = math.dist(pos, goal)
+        if distance <= 150:
+            waypoint = goal
+        else:
+            # Randomness is sampled here, once per command which is actually
+            # eligible for transmission.  Sampling it in ``_movement`` made
+            # a 10 ms scheduler tick repeatedly change its mind before the
+            # next 250 ms movement phase.
+            diversion = (reason in ('chest', 'patrol') and distance > 320 and
+                         self.rng.random() < .12)
+            step = min(distance, self.rng.uniform(
+                230 if diversion else 340,
+                430 if diversion else 560))
+            ux = (goal[0] - pos[0]) / distance
+            uy = (goal[1] - pos[1]) / distance
+            base = (pos[0] + ux * step, pos[1] + uy * step)
+            # About twelve percent of eligible central routes take one short
+            # side of a broad triangle before converging again.  Normal legs
+            # keep a smaller alternating bias.  Both retain positive progress
+            # towards the useful goal, so the variation cannot turn into a
+            # long backwards route or an edge excursion.
+            if diversion:
+                if self.rng.random() < .55:
+                    self.steer_sign *= -1
+                lateral = self.rng.uniform(90, 165) * self.steer_sign
+            elif reason == 'chest' and distance <= 470:
+                lateral = 0.0
+            else:
+                if self.rng.random() < .72:
+                    self.steer_sign *= -1
+                lateral = self.rng.uniform(28, 86) * self.steer_sign
+            waypoint = (base[0] - uy * lateral, base[1] + ux * lateral)
+        waypoint = self._clamp(waypoint, size)
+        if not allow_edges:
+            waypoint = self._project_radius(
+                waypoint, center, self._central_radius(size), size)
+        return waypoint
 
     @staticmethod
     def _segment_distance(point, start, end):
@@ -443,73 +550,48 @@ class AutopilotPlanner:
             candidates, key=lambda row: (-row[0], row[1], row[3]))
         return goal, target
 
-    def _movement(self, world, pos, now, anchor=None, combat_active=False):
+    def _movement(self, world, pos, now, anchor=None, combat_active=False,
+                  allow_edges=False):
         size = world.map_size
         center = anchor or (size[0] / 2, size[1] / 2)
+        central_radius = self._central_radius(size)
         chests = []
         combat_radius = min(size) * .18
         detour_limit = min(size) * .08
         for uid, (x, y, _seen) in world.chests.items():
             chest = (x, y)
+            if not allow_edges and math.dist(center, chest) > central_radius:
+                continue
             if (combat_active and
                     math.dist(center, chest) > combat_radius and
                     self._segment_distance(chest, pos, center) > detour_limit):
                 continue
-            # Every chest remains eligible.  The center is only a modest
-            # score preference so edge loot can never be starved.
+            # Central loot is useful throughout the attempt.  Edge cleanup is
+            # deliberately enabled only after the final combat state.
             score = math.dist(pos, chest) + math.dist(center, chest) * .15
             chests.append((score, uid, chest))
         if chests:
             self.idle_until = 0.0
-            if (self.move_reason == 'chest' and
-                    self.move_target in world.chests and
-                    self.move_goal is not None and world.move is not None):
-                _points, began, duration = world.move
-                if now < began + duration / 1000.0:
-                    return self.move_goal, self.move_reason, self.move_target
             goal, uid = self._chest_pass(pos, chests, size)
             return goal, 'chest', uid
 
-        if now < self.idle_until:
-            return None
         if self.patrol_goal is None or math.dist(pos, self.patrol_goal) <= 100:
-            if (self.settings['idle_chance_percent'] and
-                    self.rng.randrange(100) <
-                    self.settings['idle_chance_percent']):
-                self.idle_until = now + self._seconds('idle_ms')
-                self.patrol_goal = None
-                return None
             angle = self.rng.uniform(0, math.tau)
             low, high = self.settings['patrol_radius']
-            maximum = math.hypot(size[0], size[1]) * .48
-            if combat_active:
-                combat_high = min(high, min(size) * .18)
-                combat_low = min(low, combat_high)
-                radius = self.rng.uniform(combat_low, combat_high)
-            elif high >= maximum or self.rng.random() < .65:
-                bounded_high = min(high, maximum)
-                radius = self.rng.uniform(min(low, bounded_high),
-                                          bounded_high)
-            else:
-                # Occasional long legs cover the whole map while the power
-                # curve still favors positions nearer the chosen anchor.
-                radius = high + (maximum - high) * self.rng.random() ** 1.7
+            bounded_high = min(high, central_radius)
+            bounded_low = min(low, bounded_high)
+            radius = self.rng.uniform(bounded_low, bounded_high)
             self.patrol_goal = self._clamp(
                 (center[0] + math.cos(angle) * radius,
                  center[1] + math.sin(angle) * radius),
                 size)
         return self.patrol_goal, 'patrol', None
 
-    def _attack_approach(self, world, pos, uid, npc, now):
+    def _attack_approach(self, world, pos, uid, npc, now, center_limit=None):
         if (self.pending_move is not None and
                 self.pending_move['reason'] == 'attack_range' and
                 self.pending_move['target'] == uid):
             return (self.pending_move['goal'], 'attack_range', uid)
-        if (self.move_reason == 'attack_range' and self.move_target == uid and
-                self.move_goal is not None and world.move is not None):
-            _points, began, duration = world.move
-            if now < began + duration / 1000.0:
-                return self.move_goal, self.move_reason, self.move_target
         target = npc.position(now)
         distance = math.dist(pos, target)
         if distance <= self.attack_range or distance <= 0:
@@ -518,6 +600,10 @@ class AutopilotPlanner:
         travel = max(0.0, distance - stop_range)
         goal = (pos[0] + (target[0] - pos[0]) * travel / distance,
                 pos[1] + (target[1] - pos[1]) * travel / distance)
+        if center_limit is not None:
+            center = (world.map_size[0] / 2, world.map_size[1] / 2)
+            goal = self._project_radius(
+                goal, center, center_limit, world.map_size)
         self.idle_until = 0.0
         self.patrol_goal = None
         return self._clamp(goal, world.map_size), 'attack_range', uid
@@ -561,6 +647,7 @@ class AutopilotPlanner:
         if (pending['goal'] == goal and pending['reason'] == command.reason and
                 pending['target'] == command.target):
             pending['deadline'] = write_mono + command.response_timeout
+            pending['sent_at'] = write_mono
 
     def manual_movement(self, now):
         """Let a human movement override server navigation, not combat."""
@@ -611,10 +698,17 @@ class AutopilotPlanner:
         if (confirmation is not None and
                 confirmation['seq'] > pending['confirmation_seq']):
             if math.dist(confirmation['destination'], pending['goal']) <= 40:
+                sent_at = pending.get('sent_at')
+                if sent_at is not None and confirmation['began'] >= sent_at:
+                    self.move_response_ms.append(
+                        (confirmation['began'] - sent_at) * 1000.0)
                 self.pending_move = None
                 self.move_goal = pending['goal']
                 self.move_reason = pending['reason']
                 self.move_target = pending['target']
+                self.next_steer_at = max(
+                    self.next_steer_at,
+                    confirmation['began'] + self.rng.uniform(.20, .29))
             elif any(math.dist(confirmation['destination'], goal) <= 40
                      for goal, _expires in self.superseded_move_goals):
                 # This is the ordered reply to a route which the planner
@@ -635,6 +729,10 @@ class AutopilotPlanner:
             self.move_goal = None
             self.move_reason = ''
             self.move_target = None
+            # A timeout of exactly two 250 ms slots can retry forever at the
+            # same rejected phase.  This short non-periodic delay guarantees
+            # another phase even before enough samples exist for calibration.
+            self.next_steer_at = now + self.rng.uniform(.025, .11)
 
     def decide(self, world, now):
         self.last_decide_at = now
@@ -654,6 +752,14 @@ class AutopilotPlanner:
         if pos is None:
             return ()
         self._observe_pending_move(world, now)
+        if world.reward_available:
+            self.target = None
+            self.pending_move = None
+            self.move_goal = None
+            self.move_reason = ''
+            self.move_target = None
+            self.patrol_goal = None
+            return ()
         commands = []
 
         alive = {uid: npc for uid, npc in world.npcs.items() if npc.hp > 0}
@@ -727,8 +833,13 @@ class AutopilotPlanner:
                         'attack', ((1023, b''),), 'attack_retry', uid,
                         retry_delay=retry_delay))
                     self.attack_retry_at = now + retry_delay
-            elif distance > self.attack_range:
-                approach = self._attack_approach(world, pos, uid, npc, now)
+            elif distance > self.attack_range and now >= ready:
+                center_limit = None
+                if not final_wave:
+                    center_limit = (self._central_radius(world.map_size) +
+                                    self.attack_range - 80)
+                approach = self._attack_approach(
+                    world, pos, uid, npc, now, center_limit=center_limit)
 
         if approach is not None and self.pending_move is not None:
             pending_route = (self.pending_move['goal'],
@@ -746,30 +857,35 @@ class AutopilotPlanner:
             return tuple(commands)
         if approach is not None:
             movement = approach
-        elif finish_enemy_priority and alive:
-            # Keep the ship's current accepted path while the last target is
-            # already in range.  Combat retries remain independent of move.
-            movement = None
         else:
             movement = self._movement(
                 world, pos, now,
                 anchor=(self.final_anchor
                         if finish_enemy_priority and not alive else None),
-                combat_active=combat_active)
+                combat_active=combat_active,
+                allow_edges=bool(final_wave and not alive))
         if movement is None:
             return tuple(commands)
         goal, reason, target = movement
-        if (goal != self.move_goal or reason != self.move_reason or
+        if (now < self.next_steer_at or
+                not self._movement_phase_ready(world, now)):
+            return tuple(commands)
+        allow_edges = bool(final_wave and not alive) or reason == 'attack_range'
+        command_goal = self._steering_waypoint(
+            pos, goal, (world.map_size[0] / 2, world.map_size[1] / 2),
+            world.map_size, reason, allow_edges=allow_edges)
+        if (command_goal != self.move_goal or reason != self.move_reason or
                 target != self.move_target):
             commands.append(AutopilotCommand(
-                'move', ((1017, struct.pack('>hh', *goal)),), reason, target,
+                'move', ((1017, struct.pack('>hh', *command_goal)),), reason, target,
                 response_timeout=MOVE_RESPONSE_TIMEOUT))
             self.pending_move = {
-                'goal': goal,
+                'goal': command_goal,
                 'reason': reason,
                 'target': target,
                 'generation': world.generation,
                 'confirmation_seq': world.move_confirmation_seq,
                 'deadline': now + MOVE_RESPONSE_TIMEOUT,
+                'sent_at': now,
             }
         return tuple(commands)

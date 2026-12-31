@@ -363,6 +363,8 @@ class ServerAutomation:
                 'autopilot_generation': self.autopilot_world.generation,
                 'autopilot_npcs': len(self.autopilot_world.npcs),
                 'autopilot_chests': len(self.autopilot_world.chests),
+                'autopilot_reward_available': bool(
+                    self.autopilot_world.reward_available),
             }
 
     def _report_repair_health(self, hp, maximum, now):
@@ -520,7 +522,7 @@ class ServerAutomation:
                             error=result.get('error'))
             try:
                 await asyncio.wait_for(
-                    self.autopilot_changed.wait(), .05 if enabled else None)
+                    self.autopilot_changed.wait(), .01 if enabled else None)
             except asyncio.TimeoutError:
                 pass
 

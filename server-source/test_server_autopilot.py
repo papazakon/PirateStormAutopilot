@@ -55,8 +55,8 @@ def settings(**changes):
 class ConfigTests(unittest.TestCase):
     def test_defaults_match_existing_client_delays(self):
         value = validate_autopilot_config()
-        self.assertEqual(value['target_acquire_ms'], [600, 1000])
-        self.assertEqual(value['target_switch_ms'], [600, 1000])
+        self.assertEqual(value['target_acquire_ms'], [400, 700])
+        self.assertEqual(value['target_switch_ms'], [400, 700])
         self.assertEqual(value['attack_retry_ms'], [100, 200])
         self.assertEqual(value['chest_pass_distance'], [240, 360])
 
@@ -95,6 +95,17 @@ class ParserTests(unittest.TestCase):
         world.apply(1067, struct.pack('>I', 9), 2.0)
         self.assertNotIn(7, world.npcs)
         self.assertNotIn(9, world.chests)
+
+    def test_bonus_result_record_stops_server_owned_actions(self):
+        world = AutopilotWorld(5)
+        world.sync_map(13, (4800, 4800), 9)
+        world.position_value = (2400, 2400)
+        world.npcs[7] = __import__('server_autopilot').Npc(
+            7, 1000, 1000, 2450, 2400, False, 0.0)
+        self.assertTrue(world.apply(1186, b'', 1.0))
+        self.assertTrue(world.reward_available)
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        self.assertEqual(planner.decide(world, 1.0), ())
 
 
 class PlannerTests(unittest.TestCase):
@@ -150,7 +161,7 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(any(row.kind == 'attack'
                             for row in planner.decide(world, .70)))
 
-    def test_every_chest_stays_eligible_on_every_wave(self):
+    def test_normal_waves_stay_central_and_final_cleanup_reaches_edges(self):
         world = self.world()
         world.npcs.clear()
         world.chests[10] = (2600, 2400, 0.0)
@@ -164,7 +175,17 @@ class PlannerTests(unittest.TestCase):
         world.chests.pop(10)
         second = next(row for row in planner.decide(world, .35)
                       if row.kind == 'move')
-        self.assertEqual((second.reason, second.target), ('chest', 11))
+        self.assertEqual((second.reason, second.target), ('patrol', None))
+
+        final = self.world()
+        final.npcs.clear()
+        final.wave = 9
+        final.chests[11] = (4300, 4300, 0.0)
+        cleanup = next(
+            row for row in
+            AutopilotPlanner(settings(), random.Random(2)).decide(final, 0.0)
+            if row.kind == 'move')
+        self.assertEqual((cleanup.reason, cleanup.target), ('chest', 11))
 
     def test_collinear_cluster_is_kept_on_one_confirmed_route(self):
         world = self.world()
@@ -192,7 +213,7 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse(any(row.kind == 'move' for row in commands))
         self.assertEqual(planner.move_target, 11)
 
-    def test_combat_defers_far_chest_until_targets_are_clear(self):
+    def test_far_chest_stays_deferred_until_final_cleanup(self):
         world = self.world()
         world.chests[11] = (4500, 4500, 0.0)
         planner = AutopilotPlanner(settings(), random.Random(12))
@@ -201,8 +222,7 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse(any(row.reason == 'chest' for row in first))
         world.npcs.clear()
         second = planner.decide(world, .1)
-        self.assertTrue(any(row.reason == 'chest' and row.target == 11
-                            for row in second))
+        self.assertFalse(any(row.reason == 'chest' for row in second))
 
     def test_final_wave_prioritizes_high_hp_and_approaches_it(self):
         world = self.world()
@@ -217,7 +237,8 @@ class PlannerTests(unittest.TestCase):
                         if row.kind == 'move' and row.reason == 'attack_range')
         self.assertEqual(approach.target, 8)
         goal = struct.unpack('>hh', approach.messages[0][1])
-        self.assertAlmostEqual(math.dist(goal, (3600, 2400)), 650, delta=2)
+        self.assertLess(math.dist(goal, (3600, 2400)), 900)
+        self.assertGreater(math.dist(goal, (3600, 2400)), 600)
 
     def test_distant_npc_is_approached_on_an_ordinary_wave(self):
         world = self.world()
@@ -243,9 +264,9 @@ class PlannerTests(unittest.TestCase):
                              for row in planner.decide(world, .1)))
         self.assertIsNotNone(planner.pending_move)
         self.assertFalse(any(row.kind == 'move'
-                             for row in planner.decide(world, .49)))
+                             for row in planner.decide(world, .43)))
         self.assertTrue(any(row.kind == 'move'
-                            for row in planner.decide(world, .5)))
+                            for row in planner.decide(world, .60)))
 
     def test_late_superseded_route_ack_does_not_trigger_manual_quiet(self):
         world = self.world()
@@ -313,8 +334,6 @@ class PlannerTests(unittest.TestCase):
         planner = AutopilotPlanner(settings(), random.Random(7))
         first = next(row for row in planner.decide(world, 0.0)
                      if row.kind == 'move')
-        self.assertFalse(any(row.kind == 'move'
-                             for row in planner.decide(world, .49)))
         goal = confirm_move(world, first, .05, duration=1000)
         self.assertFalse(any(row.kind == 'move'
                              for row in planner.decide(world, .10)))
@@ -328,9 +347,9 @@ class PlannerTests(unittest.TestCase):
         planner = AutopilotPlanner(settings(), random.Random(8))
         planner.decide(world, 0.0)
         self.assertFalse(any(row.kind == 'move'
-                             for row in planner.decide(world, .499)))
+                             for row in planner.decide(world, .43)))
         self.assertTrue(any(row.kind == 'move'
-                            for row in planner.decide(world, .5)))
+                            for row in planner.decide(world, .60)))
 
     def test_actual_write_time_reanchors_attack_and_move_deadlines(self):
         world = self.world()
@@ -341,11 +360,11 @@ class PlannerTests(unittest.TestCase):
         planner.mark_dispatched(attack, 10.4)
         planner.mark_dispatched(move, 10.8)
         self.assertAlmostEqual(planner.attack_retry_at, 10.5)
-        self.assertAlmostEqual(planner.pending_move['deadline'], 11.3)
+        self.assertAlmostEqual(planner.pending_move['deadline'], 11.23)
         self.assertFalse(any(row.kind == 'move'
-                             for row in planner.decide(world, 11.29)))
+                             for row in planner.decide(world, 11.23)))
         self.assertTrue(any(row.kind == 'move'
-                            for row in planner.decide(world, 11.3)))
+                            for row in planner.decide(world, 11.35)))
 
     def test_chest_removal_cancels_pending_route_immediately(self):
         world = self.world()
@@ -384,14 +403,18 @@ class PlannerTests(unittest.TestCase):
         kinds = {row.kind for row in planner.decide(world, 1.0)}
         self.assertEqual(kinds, {'attack', 'move'})
 
-    def test_chest_interrupts_random_idle_immediately(self):
+    def test_no_targets_still_patrols_and_chest_interrupts_it(self):
         world = self.world()
         world.npcs.clear()
         planner = AutopilotPlanner(settings(
             idle_chance_percent=100, idle_ms=[10_000, 10_000]),
             random.Random(5))
-        self.assertEqual(planner.decide(world, 0.0), ())
-        self.assertEqual(planner.idle_until, 10.0)
+        first = planner.decide(world, 0.0)
+        self.assertTrue(any(row.kind == 'move' and row.reason == 'patrol'
+                            for row in first))
+        planner.pending_move = None
+        planner.move_goal = None
+        planner.next_steer_at = 0.0
         world.chests[9] = (2500, 2400, .1)
         commands = planner.decide(world, .1)
         self.assertTrue(any(row.kind == 'move' and row.reason == 'chest'
