@@ -224,6 +224,8 @@ class GameSession(FinisherMixin):
             self.expiry_timer = None
         pulse = self.attack_pulse_task
         self._cancel_attack_pulse_locked()
+        self._retire_rocket_attempt('session_changed')
+        self._finisher_unconfirmed_target = None
         self.rule = None
         pending = [self.arena.wait_closed()]
         if pulse is not None:
@@ -299,7 +301,10 @@ class GameSession(FinisherMixin):
                         target = struct.unpack_from('>i', frame, 15)[0]
                         previous = self.selected
                         self.selected = target if target > 0 else None
-                        if self.rule and previous != self.selected:
+                        if (previous != self.selected and
+                                (self.rule is not None or
+                                 getattr(self, '_finisher_rocket_attempt', None)
+                                 is not None)):
                             self._retarget_finisher_locked(self.selected)
                             self.relay.event('selection_changed', session=self.id,
                                              uid=self.uid, selected=self.selected)
@@ -369,6 +374,7 @@ class GameSession(FinisherMixin):
                 async with self.upstream_lock:
                     now = time.monotonic()
                     target_updated = update_world(self, records, now)
+                    await self.observe_finisher_results_locked(records, now)
                     if self.automation is not None:
                         for kind, body in records:
                             self.automation.observe('in', kind, body, 'server')
@@ -430,6 +436,7 @@ class GameSession(FinisherMixin):
     def close_streams(self):
         self.closed = True
         self.automation_configured = False
+        self.close_finisher_state()
         for writer in (self.writer, self.up_writer):
             if writer is not None and writer not in self._closing_writers:
                 self._closing_writers.append(writer)

@@ -18,10 +18,12 @@ try:
     from . import control_http
     from .relay_state import SettingsUnavailable
     from .server_runtime import canonical_groups, timings
+    from .server_autopilot import validate_autopilot_config
 except ImportError:
     import control_http
     from relay_state import SettingsUnavailable
     from server_runtime import canonical_groups, timings
+    from server_autopilot import validate_autopilot_config
 
 
 LOG = logging.getLogger('ps-game-relay')
@@ -314,6 +316,55 @@ class RelayControl:
                 self._require_state_saved(uid)
                 return 200, {'ok': True, 'session': session.id,
                              'automation': self._automation_status(session, profile)}
+        if method == 'POST' and path == '/v1/autopilot/config':
+            data = json.loads(body)
+            uid = int(data['uid'])
+            revision = int(data['revision'])
+            if revision <= 0:
+                raise ValueError('invalid revision')
+            settings = validate_autopilot_config(data['settings'])
+            async with self.profile_lock(uid):
+                session = self.find_uid(uid)
+                profile = self.profile_for(uid)
+                if data.get('session') not in (None, session.id):
+                    return 409, {
+                        'error': 'game session changed',
+                        'session': session.id,
+                        'revision': profile.get('autopilot_revision', 0),
+                        'automation': self._automation_status(session, profile),
+                    }
+                current = profile.get('autopilot_revision', 0)
+                if revision <= current:
+                    reply = {
+                        'ok': True, 'session': session.id,
+                        'revision': current,
+                        'stale': revision < current,
+                        'automation': self._automation_status(session, profile),
+                    }
+                    if revision == current:
+                        self._require_state_saved(uid)
+                    return 200, reply
+                candidate = self.profile_snapshot(uid)
+                candidate['autopilot_revision'] = revision
+                candidate['autopilot'] = settings
+                previous = profile
+                self.install_profile(uid, candidate)
+                try:
+                    if session.automation is not None:
+                        session.automation.set_autopilot(settings)
+                except Exception:
+                    self.install_profile(uid, previous)
+                    if session.automation is not None and not session.closed:
+                        session.automation.set_autopilot(
+                            previous.get('autopilot', {}))
+                    raise
+                self._save_state()
+                self._require_state_saved(uid)
+                return 200, {
+                    'ok': True, 'session': session.id,
+                    'revision': revision,
+                    'automation': self._automation_status(session, candidate),
+                }
         if method == 'POST' and path == '/v1/repair/health':
             data = json.loads(body)
             uid = int(data['uid'])

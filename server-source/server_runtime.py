@@ -10,8 +10,12 @@ from pathlib import Path
 
 if __package__:
     from .repair_distance import RepairDistance, timings
+    from .server_autopilot import (AutopilotPlanner, AutopilotWorld,
+                                   validate_autopilot_config)
 else:
     from repair_distance import RepairDistance, timings
+    from server_autopilot import (AutopilotPlanner, AutopilotWorld,
+                                  validate_autopilot_config)
 
 try:
     from ..auto_repair import AutoRepair
@@ -77,7 +81,11 @@ class ServerAutomation:
         self.repair_health_issue = ''
         self.repair_health_issue_logged_at = 0.0
         self.repair_changed = asyncio.Event()
+        self.autopilot_world = AutopilotWorld(session.uid)
+        self.autopilot = AutopilotPlanner()
+        self.autopilot_changed = asyncio.Event()
         self.repair_task = asyncio.create_task(self._repair_loop())
+        self.autopilot_task = asyncio.create_task(self._autopilot_loop())
         loop = asyncio.get_running_loop()
         self.keeper.armed_changed = lambda: loop.call_soon_threadsafe(self._publish_armed)
 
@@ -134,6 +142,7 @@ class ServerAutomation:
                 self.repair_enabled and profile.get('repair_one_shot', False))
             self.repair.set_manual_quiet_delay(
                 max(0.0, min(10.0, int(profile.get('repair_delay_ms', 1000)) / 1000)))
+            self.autopilot.configure(profile.get('autopilot', {}))
             wanted = set(profile.get('armed', []))
             wanted.update(i for i, group in enumerate(self.groups.groups)
                           if group.get('auto_start'))
@@ -141,7 +150,15 @@ class ServerAutomation:
             self.set_group_state(index, True)
         self.configured = True
         self.repair_changed.set()
+        self.autopilot_changed.set()
         self._publish_armed()
+
+    def set_autopilot(self, settings):
+        """Apply one complete settings snapshot without changing sessions."""
+        value = validate_autopilot_config(settings)
+        changed = self.autopilot.configure(value)
+        self.autopilot_changed.set()
+        return changed
 
     def set_group_state(self, index, active):
         with self.keeper.lock:
@@ -192,6 +209,19 @@ class ServerAutomation:
                 self.repair_enabled = False
                 self.repair_one_shot = False
         self.update_target()
+        if (direction == 'out' and message_id == 1017 and
+                source == 'client'):
+            self.autopilot.manual_movement(
+                write_mono if write_mono is not None else time.monotonic())
+            self.autopilot_changed.set()
+        if direction == 'in':
+            map_changed = self.autopilot_world.sync_map(
+                self.session.map_id, self.session.map_size,
+                self.session.bonus_wave)
+            autopilot_changed = self.autopilot_world.apply(
+                message_id, payload, time.monotonic())
+            if map_changed or autopilot_changed:
+                self.autopilot_changed.set()
         if interrupted_by_attack:
             self.session.relay.event(
                 'repair_interrupted_by_attack', session=self.session.id,
@@ -287,6 +317,15 @@ class ServerAutomation:
     def status(self):
         with self.keeper.lock:
             policy = self.repair.distance_policy
+            autopilot = dict(self.autopilot.settings)
+            autopilot_active = bool(
+                self.configured and not self.closed and
+                autopilot.get('enabled') and
+                autopilot.get('mode') == 'bonus_fast' and
+                self.autopilot_world.map_id == 13 and
+                self.autopilot_world.map_size is not None and
+                (self.autopilot_world.position_value is not None or
+                 self.autopilot_world.move is not None))
             return {
                 'armed': sorted(self.groups.armed_indices),
                 'busy': self.groups.busy,
@@ -314,6 +353,16 @@ class ServerAutomation:
                 'repair_damage_delay_ms': policy.last_delay_ms if policy else None,
                 'repair_rtt_ms': round(self.repair.network_rtt * 1000, 3),
                 'repair_health_issue': self.repair_health_issue,
+                'autopilot': autopilot,
+                'autopilot_enabled': bool(autopilot.get('enabled')),
+                'autopilot_active': autopilot_active,
+                'autopilot_mode': autopilot.get('mode', 'bonus_fast'),
+                'autopilot_settings': {
+                    key: value for key, value in autopilot.items()
+                    if key not in ('enabled', 'mode')},
+                'autopilot_generation': self.autopilot_world.generation,
+                'autopilot_npcs': len(self.autopilot_world.npcs),
+                'autopilot_chests': len(self.autopilot_world.chests),
             }
 
     def _report_repair_health(self, hp, maximum, now):
@@ -420,6 +469,61 @@ class ServerAutomation:
                             (deadline is not None and time.monotonic() >= deadline)):
                         break
 
+    async def _autopilot_loop(self):
+        """Wake on game state and use the shared gateway for every command."""
+        while not self.closed:
+            self.autopilot_changed.clear()
+            enabled = (self.configured and self.autopilot.settings['enabled']
+                       and self.autopilot.settings['mode'] == 'bonus_fast'
+                       and not self.session.closed)
+            if enabled:
+                async with self.session.upstream_lock:
+                    if (self.closed or self.session.closed or not self.configured or
+                            not self.autopilot.settings['enabled'] or
+                            self.autopilot.settings['mode'] != 'bonus_fast'):
+                        continue
+                    now = time.monotonic()
+                    self.autopilot_world.sync_map(
+                        self.session.map_id, self.session.map_size,
+                        self.session.bonus_wave)
+                    commands = self.autopilot.decide(self.autopilot_world, now)
+                    for command in commands:
+                        if (self.closed or self.session.closed or
+                                not self.configured or
+                                not self.autopilot.settings['enabled'] or
+                                self.autopilot.settings['mode'] != 'bonus_fast'):
+                            break
+                        result = await self.session._inject_locked(
+                            command.messages, 'autopilot')
+                        if not result.get('ok'):
+                            self.autopilot.command_failed(command, now)
+                        else:
+                            self.autopilot.mark_dispatched(
+                                command, result.get('write_mono', now))
+                            if (command.kind == 'attack' and
+                                    command.reason == 'target_selected'):
+                                previous = self.session.selected
+                                self.session.selected = int(command.target)
+                                self.update_target()
+                                if (self.session.rule and
+                                        previous != self.session.selected):
+                                    self.session._retarget_finisher_locked(
+                                        self.session.selected)
+                        report = (self.session.relay.event if result.get('ok')
+                                  else self.session.relay.warning)
+                        report(
+                            'autopilot_command_sent' if result.get('ok')
+                            else 'autopilot_command_failed',
+                            session=self.session.id, uid=self.session.uid,
+                            command=command.kind, reason=command.reason,
+                            target=command.target,
+                            error=result.get('error'))
+            try:
+                await asyncio.wait_for(
+                    self.autopilot_changed.wait(), .05 if enabled else None)
+            except asyncio.TimeoutError:
+                pass
+
     def close(self):
         with self.keeper.lock:
             if self.closed:
@@ -432,9 +536,11 @@ class ServerAutomation:
         for future in pending:
             future.cancel()
         self.repair_task.cancel()
+        self.autopilot_task.cancel()
 
     async def wait_closed(self):
-        await asyncio.gather(self.repair_task, return_exceptions=True)
+        await asyncio.gather(self.repair_task, self.autopilot_task,
+                             return_exceptions=True)
         await asyncio.to_thread(self.groups.join_workers)
         # A cancelled thread-safe future can complete before the loop task's
         # finally block. Wait for that cleanup before exposing another owner.

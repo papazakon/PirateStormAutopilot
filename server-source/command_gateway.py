@@ -64,4 +64,5 @@ class CommandGateway:
                     'out', message_id, payload, source,
                     event_time=sent_at, write_mono=write_mono)
         return {'ok': True, 'sent': len(frames),
-                'last_seq': session.last_forwarded_seq}
+                'last_seq': session.last_forwarded_seq,
+                'write_mono': write_mono}

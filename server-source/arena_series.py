@@ -219,6 +219,24 @@ class ArenaSeries:
             self.stop()
         return []
 
+    def mark_dispatched(self, serial, target, sent_at):
+        """Anchor one pending step to the gateway's actual socket write."""
+        if (self.pending != serial or self.target != target or
+                type(sent_at) not in (int, float) or not isfinite(sent_at)):
+            return False
+        self.sent = sent_at
+        self.deadline = sent_at + self.profile["result_timeout_ms"]
+        return True
+
+    def mark_counter_dispatched(self, serial, target, sent_at):
+        """Anchor the parallel counter timeout to its actual socket write."""
+        if (not self.shot or self.shot["serial"] != serial or
+                self.shot["target"] != target or
+                type(sent_at) not in (int, float) or not isfinite(sent_at)):
+            return False
+        self.shot["at"] = sent_at
+        return True
+
     def resolve(self, now, serial, target, result):
         if self.pending is None or serial != self.pending or target != self.target:
             return False

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from server import GameSession, Relay, SettingsUnavailable
 
@@ -24,7 +24,8 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         s.uid = 42
         s.arm = AsyncMock(return_value='waiting_for_selection')
         s.cancel = AsyncMock()
-        s.automation = SimpleNamespace(configure=AsyncMock(), status=lambda: {})
+        s.automation = SimpleNamespace(
+            configure=AsyncMock(), set_autopilot=Mock(), status=lambda: {})
         self.relay.sessions[s.id] = s
 
     async def post(self, path, **fields):
@@ -62,6 +63,54 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         await self.groups('next', revision=8)
         self.assertEqual(self.relay.profile_for(42)['groups'][0]['name'], 'next')
         self.session.automation.configure.assert_awaited_once()
+
+    async def test_autopilot_settings_are_live_revisioned_and_persistent(self):
+        value = {'enabled': True, 'mode': 'bonus_fast',
+                 'target_switch_ms': [0, 0]}
+        first = await self.post('/v1/autopilot/config', revision=4,
+                                settings=value)
+        effective = first['automation']['autopilot']
+        self.assertEqual(first['revision'], 4)
+        self.assertEqual(first['session'], self.session.id)
+        self.assertTrue(effective['enabled'])
+        self.assertEqual(effective['target_switch_ms'], [0, 0])
+        self.session.automation.set_autopilot.assert_called_once_with(effective)
+        duplicate = await self.post('/v1/autopilot/config', revision=4,
+                                    settings={'enabled': False})
+        self.assertEqual(duplicate['automation']['autopilot_revision'], 4)
+        self.session.automation.set_autopilot.assert_called_once()
+        stale = await self.post('/v1/autopilot/config', revision=3,
+                                settings={'enabled': False})
+        self.assertTrue(stale['stale'])
+        self.restart()
+        status = (await self.status())['automation']
+        self.assertEqual(status['autopilot_revision'], 4)
+        self.assertTrue(status['autopilot']['enabled'])
+
+    async def test_autopilot_disable_and_session_conflict_report_ownership(self):
+        enabled = {'enabled': True, 'mode': 'bonus_fast'}
+        started = await self.post('/v1/autopilot/config', revision=1,
+                                  settings=enabled)
+        self.assertEqual((started['session'], started['revision']),
+                         (self.session.id, 1))
+        stopped = await self.post('/v1/autopilot/config', revision=2,
+                                  settings={'enabled': False,
+                                            'mode': 'bonus_fast'})
+        self.assertEqual(stopped['revision'], 2)
+        self.assertFalse(stopped['automation']['autopilot_enabled'])
+        self.assertFalse(stopped['automation']['autopilot_active'])
+        self.assertEqual(self.session.automation.set_autopilot.call_count, 2)
+
+        body = json.dumps({
+            'uid': 42, 'session': 'replaced-session', 'revision': 3,
+            'settings': enabled,
+        }).encode()
+        code, conflict = await self.relay._request(
+            'POST', '/v1/autopilot/config', body)
+        self.assertEqual(code, 409)
+        self.assertEqual(conflict['session'], self.session.id)
+        self.assertEqual(conflict['revision'], 2)
+        self.assertEqual(conflict['automation']['autopilot_revision'], 2)
 
     async def test_failed_configuration_does_not_consume_a_revision(self):
         await self.groups('first', revision=5)

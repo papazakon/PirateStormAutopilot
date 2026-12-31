@@ -25,6 +25,18 @@ ARENA_TARGET_ITEMS = frozenset(ROCKET_IDS) | {119}
 LOG = logging.getLogger('ps-game-relay.arena')
 
 
+def _arena_position(route, now):
+    """Keep the last server position until a new route or map event replaces it."""
+    if route is None:
+        return None
+    start, duration, path = route
+    if now < start or not path:
+        return None
+    if now >= start + duration:
+        return path[-1][:2]
+    return _position(route, now)
+
+
 class Arena:
     QUIET = 5.0
 
@@ -174,10 +186,10 @@ class Arena:
         return
 
     def _movement(self, session, kind, body, now):
-        if kind in (1107, 1271):
+        if kind in (1010, 1107, 1271):
             self.routes.clear()
             return
-        if kind == 1014 and len(body) >= 4:
+        if kind in (1014, 1031) and len(body) >= 4:
             self.routes.pop(int.from_bytes(body[:4], 'big'), None)
             return
         if kind == 1015:
@@ -192,8 +204,8 @@ class Arena:
                 self.routes[ident] = (now, 0, [(x, y, 0)])
 
     def _distance(self, session, target, now):
-        own = _position(self.routes.get(session.uid), now)
-        other = _position(self.routes.get(target), now)
+        own = _arena_position(self.routes.get(session.uid), now)
+        other = _arena_position(self.routes.get(target), now)
         if own is None or other is None:
             return None
         return hypot(own[0] - other[0], own[1] - other[1])
@@ -292,7 +304,7 @@ class Arena:
             if int.from_bytes(body[:4], 'big') != ident:
                 return False
             status = body[4]
-            return self._resolve(session, now, 'active' if status == 0 else 'refused', status or None)
+            return self._resolve(session, now, 'hit' if status == 0 else 'refused', status or None)
         if action == 'item' and kind == 1131 and len(body) == 3:
             if int.from_bytes(body[:2], 'big') != ident:
                 return False
@@ -301,10 +313,10 @@ class Arena:
             if int.from_bytes(body[:2], 'big') != ident:
                 return False
             quantity = int.from_bytes(body[2:], 'big')
-            if self.quantity is None or quantity >= self.quantity:
-                self.quantity = quantity
-                return False
+            previous = self.quantity
             self.quantity = quantity
+            if previous is not None and quantity >= previous:
+                return False
             return self._resolve(session, now, 'active')
         return False
 
@@ -424,6 +436,11 @@ class Arena:
         if not result.get('ok'):
             self._finish(session, 'failed')
             return False
+        write_mono = result.get('write_mono')
+        if type(write_mono) in (int, float) and isfinite(write_mono):
+            self.runner.mark_dispatched(
+                event['serial'], target, write_mono * 1000)
+            now = write_mono
         self._log(session, 'sent', slot=event['slot'], target=target,
                   after_hit_ms=round((now - self.hit_at) * 1000, 3))
         return True
@@ -436,6 +453,10 @@ class Arena:
                         (1019, struct.pack('>i', session.selected or -1))]
         result = await session._inject_locked(messages, 'arena')
         if result.get('ok'):
+            write_mono = result.get('write_mono')
+            if type(write_mono) in (int, float) and isfinite(write_mono):
+                self.runner.mark_counter_dispatched(
+                    event['serial'], target, write_mono * 1000)
             self._log(session, 'counter_sent', target=target,
                       counter_attempt=event['attempt'])
         return result.get('ok', False)

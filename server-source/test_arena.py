@@ -59,7 +59,11 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.s.selected = 55
         self.a.configure(dict(enabled=True, revision=1, kind='item', id=7,
                               single=False, players_only=False))
-        for now in (1, 3, 7, 12):
+        base = time.monotonic()
+        gateway_now = [base]
+        self.s.command_gateway.monotonic_clock = lambda: gateway_now[0]
+        for offset in (0, 2, 6, 11):
+            now = gateway_now[0] = base + offset
             await self.a.react_locked(self.s, [hit(88), hit(99)], now)
         self.assertEqual(self.out, [(1019, struct.pack('>i',88)), (1130,b'\0\x07'),
                                     (1019,struct.pack('>i',55))]*2)
@@ -125,6 +129,76 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.a.result, 'completed')
         self.assertFalse(self.a.enabled)
         self.assertEqual(len(self.out), 1)
+
+    async def test_targeted_order_success_finishes_without_timeout_retry(self):
+        profile = new_arena_profile()
+        profile['steps'] = [dict(profile['steps'][0], kind='order', id=1)]
+        self.a.configure(dict(enabled=True, revision=1, kind='order', id=1,
+                              players_only=False, series_profile=profile))
+        now = time.monotonic()
+        await self.a.react_locked(self.s, [hit(99)], now)
+        self.assertEqual(sum(kind == 1579 for kind, _body in self.out), 1)
+        await self.a.react_locked(
+            self.s, [(1580, struct.pack('>iB', 1, 0))], now + .01)
+        self.assertEqual(self.a.result, 'completed')
+        await self.a.react_locked(self.s, [], now + .6)
+        self.assertEqual(sum(kind == 1579 for kind, _body in self.out), 1)
+
+    async def test_actual_gateway_write_time_anchors_step_and_counter(self):
+        profile = new_arena_profile()
+        profile.update(counter=True, steps=profile['steps'][:1])
+        now = time.monotonic()
+        actual_write = now + .075
+        self.s.command_gateway.monotonic_clock = lambda: actual_write
+        self.a.configure(dict(enabled=True, revision=1, kind='item', id=46,
+                              players_only=False, series_profile=profile))
+        await self.a.react_locked(self.s, [hit(99)], now)
+        self.assertAlmostEqual(self.a.runner.sent, actual_write * 1000)
+        self.assertAlmostEqual(
+            self.a.runner.deadline,
+            actual_write * 1000 + profile['result_timeout_ms'])
+        self.assertAlmostEqual(self.a.runner.shot['at'], actual_write * 1000)
+        self.a.close()
+
+    async def test_unknown_inventory_acceptance_does_not_repeat_item(self):
+        groups = SimpleNamespace(inventory={}, orders={}, item_global_until=0,
+                                 server_global_until=0)
+        self.s.automation = SimpleNamespace(groups=groups,
+                                            observe=lambda *args, **kwargs: None)
+        profile = new_arena_profile()
+        profile['steps'] = profile['steps'][:1]
+        self.a.configure(dict(enabled=True, revision=1, kind='item', id=46,
+                              players_only=False, series_profile=profile))
+        now = time.monotonic()
+        await self.a.react_locked(self.s, [hit(99)], now)
+        await self.a.react_locked(
+            self.s, [(1133, struct.pack('>hi', 46, 9))], now + .01)
+        await self.a.react_locked(self.s, [], now + .6)
+        self.assertEqual(self.a.result, 'completed')
+        self.assertEqual(
+            sum(row == (1130, struct.pack('>h', 46)) for row in self.out), 1)
+
+    async def test_arena_position_keeps_endpoint_until_remove_or_map_reset(self):
+        profile = new_arena_profile()
+        profile['steps'] = [dict(profile['steps'][3], delay_ms=0)]
+        now = time.monotonic()
+        ended = now - 10
+        self.a.routes = {
+            7: (ended, 1, [(0, 0, 0), (100, 0, 100)]),
+            42: (ended, 1, [(0, 50, 0), (100, 50, 100)]),
+        }
+        self.a.players.add(42)
+        self.a.configure(dict(enabled=True, revision=1, kind='item', id=119,
+                              players_only=False, series_profile=profile))
+        await self.a.react_locked(self.s, [hit(42)], now)
+        self.assertIn((1130, struct.pack('>h', 119)), self.out)
+        self.a.close()
+
+        self.a._movement(self.s, 1031, struct.pack('>I', 42), now)
+        self.assertIsNone(self.a._distance(self.s, 42, now))
+        self.a.routes[42] = (now, 0, [(100, 50, 0)])
+        self.a._movement(self.s, 1010, b'', now)
+        self.assertFalse(self.a.routes)
 
     async def test_shield_one_immediate_retry_only_on_refusal(self):
         self.s.automation = SimpleNamespace(groups=SimpleNamespace(inventory={46:{'qty':438}}),
@@ -211,11 +285,14 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.s.automation = SimpleNamespace(groups=groups,observe=lambda *a,**k:None)
         self.a.configure(self.series_config())
         t=time.monotonic()
+        gateway_now = [t]
+        self.s.command_gateway.monotonic_clock = lambda: gateway_now[0]
         await self.a.react_locked(self.s,[hit(42)],t)
         self.assertEqual(self.out[-1],(1130,struct.pack('>h',46)))
         await self.a.react_locked(self.s,[(1133,struct.pack('>hi',46,9))],t+.01)
         await self.a.react_locked(self.s,[],t+.799)
         self.assertEqual(len(self.out),1)
+        gateway_now[0] = t+.802
         await self.a.react_locked(self.s,[],t+.802)
         self.assertIn((1130,struct.pack('>h',59)),self.out)
         groups.inventory[59]['qty']=19
@@ -225,6 +302,7 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         before=sum(1 for row in self.out if row==(1130,struct.pack('>h',82)))
         await self.a.react_locked(self.s,[],t+3.799)
         self.assertEqual(sum(1 for row in self.out if row==(1130,struct.pack('>h',82))),before)
+        gateway_now[0] = t+3.804
         await self.a.react_locked(self.s,[],t+3.804)
         self.assertIn((1130,struct.pack('>h',82)),self.out)
 

@@ -6,9 +6,9 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The published baseline is `2026.12.31.30`. The current source candidate is
-`2026.12.31.32`; `.31` was never published. A candidate is not a release until
-the frozen EXE, `.30 -> .32` transition, commit-pinned manifest and deployed
+The published baseline is `2026.12.31.32`. The current source candidate is
+`2026.12.31.33`; `.31` was never published. A candidate is not a release until
+the frozen EXE, `.32 -> .33` transition, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
@@ -24,6 +24,15 @@ Implemented in the current source:
   compatible fields;
 - the product and updater retain one visible EXE. Transitional files live
   under `config/updates`, never beside the launcher.
+- Snowy Ballad execution has revisioned client/VPS ownership. An ambiguous
+  control timeout keeps the local packet path blocked and repeats the complete
+  idempotent snapshot until status or a reply confirms one owner;
+- the VPS Snowy planner keeps authoritative NPC, chest, movement, attempt and
+  target state. Attack and movement are independent, and their deadlines are
+  anchored to the actual game-socket write;
+- explicit finisher rocket rejection can repeat only that rocket even after
+  the cannon result closes the one-shot rule. Silence never causes a blind
+  consumable retry.
 
 The client compatibility host still assembles ordered source fragments into
 one frozen namespace. Feature game-action state machines retain their proven
@@ -36,7 +45,12 @@ presented as completed implementation.
 
 - `bind_system.py` - shared bind parsing, capture and activation semantics.
 - `bonus_mode_client.py` - Snowy Ballad map-entry decision and adoption of
-  authoritative VPS map/wave state.
+  authoritative VPS map/wave/generation state, plus the compatibility local
+  execution path used until server ownership is confirmed.
+- `autopilot_settings.py` - one validated Snowy settings schema shared by the
+  desktop and the VPS.
+- `client_popup.py` - bounded, nonblocking cleanup of the optional Qt event
+  popup. A UI bridge timeout cannot stall target switching.
 - `arena_client.py`, `arena_series.py` - arena configuration and series model.
 - `ui_patch.py` connects the legacy host. `ui_bridge.py` publishes display
   snapshots. `fast_ui.py` owns the canvas, focus, input and navigation.
@@ -79,11 +93,16 @@ concatenation to access another feature's private state.
 - `server_runtime.py` - orchestration of server-side feature controllers.
 - `map_state.py` - passive parser and state updater for map and Snowy Ballad
   wave records. It never issues commands.
+- `server_autopilot.py` - pure authoritative Snowy world model and planner.
+  It owns target selection, range approach, central combat routing, full-map
+  loot, patrol, route confirmation and attempt generation. It has no sockets,
+  HTTP or UI imports.
 - `auto_repair.py` - repair state machine.
 - `repair_distance.py` - repair distance/timing policy.
 - `group_controller.py`, `group_protocol.py` - group scheduling and protocol.
 - `arena.py` - arena runtime series behavior.
-- `finisher.py` - finisher behavior.
+- `finisher.py` - finisher behavior and the session-local rocket result state
+  which survives completion of the parallel cannon step.
 
 ## Persistence contract
 
@@ -126,8 +145,9 @@ sender. UI tests use primitive snapshots instead of live game commands.
 
 ## Current isolation guarantees
 
-- Snowy Ballad map detection is owned by `map_state.py` on the VPS and
-  `bonus_mode_client.py` in the client.
+- Snowy Ballad map detection is owned by `map_state.py`; server execution is
+  owned by `server_autopilot.py`, while `bonus_mode_client.py` owns entry and
+  the explicitly gated compatibility fallback.
 - Repair recovery is owned by `auto_repair.py`; it does not depend on map or
   arena UI state.
 - The common bind system owns hotkey interpretation, including mouse buttons
@@ -300,7 +320,7 @@ it performs no login or game request.
 
 The migration is incremental and every step must remain releasable:
 
-1. Keep `2026.12.31.30` as the published behavior baseline.
+1. Keep `2026.12.31.32` as the published behavior baseline.
 2. Introduce pure contracts, layout primitives and live-settings coordination
    behind the existing public methods.
 3. Move the bind router and state/revision handling behind compatibility

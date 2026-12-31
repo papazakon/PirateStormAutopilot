@@ -1,0 +1,104 @@
+"""Validated, JSON-safe configuration for the autopilot feature.
+
+This module contains no UI, socket or game-packet code.  The desktop and the
+VPS use the same normalized snapshot so a live edit cannot acquire a different
+meaning on either side of the control connection.
+"""
+
+from copy import deepcopy
+
+
+DEFAULT_AUTOPILOT_SETTINGS = {
+    'schema': 1,
+    # Existing Snowy Ballad timings from the verified client.
+    'map_ready_ms': [1000, 1500],
+    'target_acquire_ms': [600, 1000],
+    'target_switch_ms': [600, 1000],
+    'attack_retry_ms': [100, 200],
+    # New bounded movement policy.  An idle pause is considered only when
+    # neither a live target nor a collectible chest needs attention.
+    'idle_ms': [350, 1200],
+    'idle_chance_percent': 10,
+    # Typical patrol spread around the map centre.  It biases idle movement;
+    # it is not a hard boundary for targets or chests.
+    'patrol_radius': [500, 1800],
+    # Continue a chest route beyond the pickup point.  This avoids stopping
+    # on the edge of the server pickup radius and makes consecutive routes
+    # flow into one another instead of producing a rigid stop-start pattern.
+    'chest_pass_distance': [240, 360],
+    # Retained in schema 1 only so existing settings files and older VPS
+    # profiles keep loading.  The universal Snowy Ballad policy does not use
+    # either value as a movement or loot boundary.
+    'center_radius': 650,
+    'global_loot_wave': 7,
+}
+
+
+_RANGES = {
+    'map_ready_ms': (0, 60000),
+    'target_acquire_ms': (0, 60000),
+    'target_switch_ms': (0, 60000),
+    'attack_retry_ms': (0, 10000),
+    'idle_ms': (0, 60000),
+    'patrol_radius': (20, 2400),
+    'chest_pass_distance': (0, 1200),
+}
+AUTOPILOT_RANGE_FIELDS = frozenset(_RANGES)
+
+
+def _integer(value, low, high, name):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError('invalid autopilot setting: ' + name)
+    return value
+
+
+def _range(value, low, high, name):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError('invalid autopilot range: ' + name)
+    minimum = _integer(value[0], low, high, name + '.min')
+    maximum = _integer(value[1], low, high, name + '.max')
+    if minimum > maximum:
+        raise ValueError('reversed autopilot range: ' + name)
+    return [minimum, maximum]
+
+
+def normalize_autopilot_settings(value=None):
+    """Return a complete validated snapshot without mutating *value*.
+
+    Missing fields are migrated from the documented defaults.  Unknown fields
+    are deliberately not copied into the runtime snapshot; persistence keeps
+    them at its own compatibility boundary.
+    """
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError('invalid autopilot settings')
+    schema = value.get('schema', 1)
+    if type(schema) is not int or schema != 1:
+        raise ValueError('unsupported autopilot settings')
+    result = {'schema': 1}
+    for name, (low, high) in _RANGES.items():
+        result[name] = _range(
+            value.get(name, DEFAULT_AUTOPILOT_SETTINGS[name]), low, high, name)
+    result['idle_chance_percent'] = _integer(
+        value.get('idle_chance_percent',
+                  DEFAULT_AUTOPILOT_SETTINGS['idle_chance_percent']),
+        0, 100, 'idle_chance_percent')
+    result['center_radius'] = _integer(
+        value.get('center_radius', DEFAULT_AUTOPILOT_SETTINGS['center_radius']),
+        100, 2400, 'center_radius')
+    result['global_loot_wave'] = _integer(
+        value.get('global_loot_wave',
+                  DEFAULT_AUTOPILOT_SETTINGS['global_loot_wave']),
+        1, 100, 'global_loot_wave')
+    return result
+
+
+def default_autopilot_settings():
+    return deepcopy(DEFAULT_AUTOPILOT_SETTINGS)
+
+
+def random_value(settings, name, rng):
+    """Select one inclusive value from a normalized integer range."""
+    minimum, maximum = settings[name]
+    return minimum if minimum == maximum else rng.randint(minimum, maximum)

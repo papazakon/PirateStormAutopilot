@@ -7,15 +7,19 @@ from copy import deepcopy
 
 if __package__:
     from .settings_store import SettingsStore
+    from .server_autopilot import validate_autopilot_config
 else:
     from settings_store import SettingsStore
+    from server_autopilot import validate_autopilot_config
 
 
 def new_profile():
     return {'groups': [], 'group_hash': '', 'armed': set(),
             'groups_revision': 0, 'state_revision': 0, 'repair_enabled': False,
             'repair_delay_ms': 1000, 'repair_revision': 0,
-            'repair_one_shot': False, 'repair_distance': False}
+            'repair_one_shot': False, 'repair_distance': False,
+            'autopilot_revision': 0,
+            'autopilot': validate_autopilot_config()}
 
 
 _TIMING_FIELDS = frozenset(('shot_delay_ms', 'retry_interval_ms', 'retry_after_reject_ms',
@@ -42,6 +46,10 @@ def _decode_profile(saved, canonical_groups, validate_timings):
     groups_revision = saved.get('groups_revision', 0)
     if type(groups_revision) is not int or groups_revision < 0:
         raise ValueError('invalid groups revision')
+    autopilot_revision = saved.get('autopilot_revision', 0)
+    if type(autopilot_revision) is not int or autopilot_revision < 0:
+        raise ValueError('invalid autopilot revision')
+    autopilot = validate_autopilot_config(saved.get('autopilot', {}))
     for key in ('repair_enabled', 'repair_distance', 'repair_one_shot'):
         flag = saved.get(key, False)
         if type(flag) is not bool and not (type(flag) is int and flag in (0, 1)):
@@ -63,7 +71,9 @@ def _decode_profile(saved, canonical_groups, validate_timings):
         repair_timings=settings,
         repair_delay_ms=max(0, min(10000, int(saved.get('repair_delay_ms', 1000)))),
         repair_revision=max(0, int(saved.get('repair_revision', 0))),
-        repair_one_shot=bool(saved.get('repair_one_shot', False)))
+        repair_one_shot=bool(saved.get('repair_one_shot', False)),
+        autopilot_revision=autopilot_revision,
+        autopilot=autopilot)
     return profile
 
 
@@ -86,7 +96,9 @@ def _encode_profile(profile, saved, previous_groups):
                 repair_enabled=profile['repair_enabled'], repair_distance=profile['repair_distance'],
                 repair_timings={**extra, **profile.get('repair_timings', {})},
                 repair_delay_ms=profile['repair_delay_ms'], repair_revision=profile['repair_revision'],
-                repair_one_shot=profile['repair_one_shot'])
+                repair_one_shot=profile['repair_one_shot'],
+                autopilot_revision=profile.get('autopilot_revision', 0),
+                autopilot=validate_autopilot_config(profile.get('autopilot', {})))
 
 
 class ProfileStore:

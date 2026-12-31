@@ -75,6 +75,15 @@ client, relay and release change in this directory.
   hotkey must never toggle the master enable flag.
 - Timing and retries belong to their feature. Repair timing must not leak into
   arena, groups or finisher behavior.
+- Snowy Ballad has exactly one packet-command owner. While a revisioned start,
+  update or stop has an ambiguous result, keep the local path gated and retry
+  the complete snapshot. A timeout is not proof that the VPS rejected it.
+- Keep Snowy world parsing and decisions in `server_autopilot.py`. Map entry
+  remains a client action. Anchor movement and attack deadlines to the
+  gateway's actual `write_mono`, not to an earlier planning timestamp.
+- An explicit finisher rocket rejection may retry the same rocket while the
+  selected target is still alive and eligible. Missing results must never
+  cause a blind consumable retry.
 - Treat old configuration as an input contract. Normalize it at one boundary
   and keep the internal representation consistent.
 

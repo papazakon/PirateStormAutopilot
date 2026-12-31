@@ -173,13 +173,36 @@ class RelayState:
                          'repair_timings': profile.get('repair_timings', {}),
                          'repair_active': False, 'repair_pending': False,
                          'repair_delay_ms': profile.get('repair_delay_ms', 1000),
-                         'repair_one_shot': profile.get('repair_one_shot', False)})
+                         'repair_one_shot': profile.get('repair_one_shot', False),
+                         'autopilot': profile.get('autopilot', {}),
+                         'autopilot_enabled': bool(
+                             profile.get('autopilot', {}).get('enabled')),
+                         'autopilot_active': False,
+                         'autopilot_mode': profile.get(
+                             'autopilot', {}).get('mode', 'bonus_fast'),
+                         'autopilot_settings': {
+                             key: value for key, value in
+                             profile.get('autopilot', {}).items()
+                             if key not in ('enabled', 'mode')},
+                         'autopilot_npcs': 0, 'autopilot_chests': 0})
+        runtime.setdefault('autopilot', profile.get('autopilot', {}))
+        runtime.setdefault('autopilot_enabled', bool(
+            runtime['autopilot'].get('enabled')))
+        runtime.setdefault('autopilot_active', False)
+        runtime.setdefault('autopilot_mode',
+                           runtime['autopilot'].get('mode', 'bonus_fast'))
+        runtime.setdefault('autopilot_settings', {
+            key: value for key, value in runtime['autopilot'].items()
+            if key not in ('enabled', 'mode')})
+        runtime.setdefault('autopilot_npcs', 0)
+        runtime.setdefault('autopilot_chests', 0)
         runtime.update(catalog_ready=bool(session.automation is not None and
                                            getattr(session, 'automation_configured', False)),
                        state_revision=profile.get('state_revision', 0),
                        groups_revision=profile.get('groups_revision', 0),
                        group_hash=profile.get('group_hash', ''),
                        repair_revision=profile.get('repair_revision', 0),
+                       autopilot_revision=profile.get('autopilot_revision', 0),
                        repair_one_shot=runtime.get(
                            'repair_one_shot', profile.get('repair_one_shot', False)),
                        map_id=getattr(session, 'map_id', None),
