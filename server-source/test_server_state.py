@@ -163,6 +163,70 @@ class StatePersistenceTests(unittest.TestCase):
             self.assertEqual(automation.changed, 1)
             self.assertEqual(payload['session'], 'fixture')
 
+    def test_desktop_health_heartbeat_never_overwrites_known_game_hp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            relay = self.relay(Path(folder) / 'state.json')
+
+            class Automation:
+                def __init__(self):
+                    self.changed = 0
+
+                def health_changed(self, _now):
+                    self.changed += 1
+
+                def status(self):
+                    return {'repair_enabled': True, 'catalog_revision': 1}
+
+            automation = Automation()
+            session = SimpleNamespace(
+                uid=42, id='fixture', closed=False,
+                upstream_lock=asyncio.Lock(), automation=automation,
+                automation_configured=True, player_hp=29465,
+                player_max_hp=40735, player_hp_seen_at=0.0)
+            relay.sessions['fixture'] = session
+            body = json.dumps({
+                'uid': 42, 'session': 'fixture',
+                'hp': 40735, 'max_hp': 40735,
+            }).encode()
+            status, payload = asyncio.run(
+                relay._request('POST', '/v1/repair/health', body))
+            self.assertEqual(status, 200)
+            self.assertEqual((session.player_hp, session.player_max_hp),
+                             (29465, 40735))
+            self.assertEqual(automation.changed, 1)
+            self.assertEqual(payload['session'], 'fixture')
+            self.assertEqual(relay.events[-1]['kind'],
+                             'repair_health_mismatch')
+            self.assertEqual(relay.events[-1]['server_hp'], 29465)
+            self.assertEqual(relay.events[-1]['client_hp'], 40735)
+
+    def test_desktop_health_heartbeat_does_not_invent_missing_current_hp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            relay = self.relay(Path(folder) / 'state.json')
+
+            class Automation:
+                def health_changed(self, _now):
+                    pass
+
+                def status(self):
+                    return {'repair_enabled': True, 'catalog_revision': 1}
+
+            session = SimpleNamespace(
+                uid=42, id='fixture', closed=False,
+                upstream_lock=asyncio.Lock(), automation=Automation(),
+                automation_configured=True, player_hp=None,
+                player_max_hp=None, player_hp_seen_at=0.0)
+            relay.sessions['fixture'] = session
+            body = json.dumps({
+                'uid': 42, 'session': 'fixture',
+                'hp': 40735, 'max_hp': 40735,
+            }).encode()
+            status, _payload = asyncio.run(
+                relay._request('POST', '/v1/repair/health', body))
+            self.assertEqual(status, 200)
+            self.assertEqual(session.player_hp, None)
+            self.assertEqual(session.player_max_hp, 40735)
+
 
 class ConfigurationGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_runtime_state_is_not_saved_before_profile_loads(self):

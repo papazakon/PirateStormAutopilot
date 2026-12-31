@@ -100,6 +100,8 @@ class GameSession(FinisherMixin):
         self.player_hp: int | None = None
         self.player_max_hp: int | None = None
         self.player_hp_seen_at = 0.0
+        self.health_sync_issue: str | None = None
+        self.health_sync_issue_logged_at = 0.0
         self.last_forwarded_seq: int | None = None
         self.seq_offset = 0
         self.rule: Rule | None = None
@@ -232,6 +234,8 @@ class GameSession(FinisherMixin):
                     self.details = ItemDetails()
                     self.player_hp = self.player_max_hp = None
                     self.player_hp_seen_at = 0.0
+                    self.health_sync_issue = None
+                    self.health_sync_issue_logged_at = 0.0
                     self.seq_offset = 0
                     self.last_forwarded_seq = None
                     self.relay.event('login_frame', session=self.id, uid=self.uid)
@@ -839,8 +843,10 @@ class Relay:
             uid = int(data['uid'])
             hp = data.get('hp')
             maximum = data.get('max_hp')
-            if (type(hp) is not int or type(maximum) is not int or
-                    not 0 <= hp <= maximum or not 0 < maximum <= 100_000_000):
+            if (type(maximum) is not int or
+                    not 0 < maximum <= 100_000_000 or
+                    (hp is not None and
+                     (type(hp) is not int or not 0 <= hp <= maximum))):
                 raise ValueError('invalid player health')
             session = self.find_uid(uid)
             async with session.upstream_lock:
@@ -849,21 +855,41 @@ class Relay:
                     return 409, {'error': 'game session changed'}
                 now = time.monotonic()
                 old_hp, old_maximum = session.player_hp, session.player_max_hp
-                maximum_changed = (old_maximum is not None and
-                                   old_maximum != maximum)
-                if maximum_changed and session.automation is not None:
-                    session.automation.reset_repair_state(
-                        'client_max_hp_changed', previous_max_hp=old_maximum,
-                        current_max_hp=maximum)
-                session.player_max_hp = maximum
-                # Direct game packets remain authoritative during combat. The
-                # desktop heartbeat fills a missing or quiet snapshot, which
-                # repairs parser/order gaps after a ship change without
-                # overwriting a fresher damage packet.
-                if (old_hp is None or maximum_changed or
-                        now - session.player_hp_seen_at >= .75):
-                    session.player_hp = hp
-                    session.player_hp_seen_at = now
+                # The desktop world snapshot is not in the game data path and
+                # can retain an old HP value. Current HP therefore comes only
+                # from relayed game packets. The heartbeat may fill a missing
+                # maximum after login/ship change, but cannot overwrite either
+                # value once the relay has learned it from the game.
+                if old_maximum is None:
+                    session.player_max_hp = maximum
+                issue = None
+                if hp is not None:
+                    if old_hp is None:
+                        issue = 'server_missing_hp'
+                    elif old_hp != hp or (old_maximum is not None and
+                                          old_maximum != maximum):
+                        issue = 'mismatch'
+                previous_issue = getattr(session, 'health_sync_issue', None)
+                last_issue_at = getattr(session, 'health_sync_issue_logged_at', 0.0)
+                if issue is not None:
+                    if issue != previous_issue or now - last_issue_at >= 30.0:
+                        self.warning(
+                            'repair_health_server_missing' if
+                            issue == 'server_missing_hp' else
+                            'repair_health_mismatch',
+                            session=session.id, uid=uid,
+                            server_hp=old_hp, server_max_hp=old_maximum,
+                            client_hp=hp, client_max_hp=maximum)
+                        session.health_sync_issue_logged_at = now
+                    session.health_sync_issue = issue
+                elif previous_issue is not None:
+                    self.event('repair_health_sync_recovered', session=session.id,
+                               uid=uid, server_hp=old_hp,
+                               server_max_hp=old_maximum,
+                               client_hp=hp, client_max_hp=maximum,
+                               previous_issue=previous_issue)
+                    session.health_sync_issue = None
+                    session.health_sync_issue_logged_at = 0.0
                 if session.automation is not None:
                     session.automation.health_changed(now)
                 changed = ((old_hp, old_maximum) !=
