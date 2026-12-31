@@ -39,6 +39,7 @@ class Arena:
         self.action = None
         self.runner = None
         self.timer = None
+        self._resume_tasks = set()
         self.attempt = self.episode = 0
         self.reason = self.source = None
         self.delay_ms = self.retries = 0
@@ -52,9 +53,23 @@ class Arena:
         if self.timer:
             self.timer.cancel()
             self.timer = None
+        if self._resume_tasks:
+            # A resume can itself finish the series. Never cancel its caller.
+            current = asyncio.current_task()
+            for task in tuple(self._resume_tasks):
+                if task is not current and not task.done():
+                    task.cancel()
         if self.runner:
             self.runner.stop()
+        self._counter_retries.clear()
         self.source = None
+
+    async def wait_closed(self):
+        current = asyncio.current_task()
+        pending = tuple(task for task in self._resume_tasks if task is not current)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._resume_tasks.difference_update(pending)
 
     @property
     def awaiting(self):
@@ -71,6 +86,21 @@ class Arena:
         revision = int(data['revision'])
         if revision <= self.revision:
             return self.status()
+        supplied = data.get('series_profile')
+        # Older profiles store the opening action separately in "first".
+        # A current empty editor can only switch off an existing sequence.
+        if (isinstance(supplied, dict) and supplied.get('steps') == [] and
+                ('first' not in supplied or supplied.get('schema') == 2)):
+            if data.get('enabled') is not False:
+                raise ValueError('empty arena sequence')
+            self.close()
+            self.enabled = False
+            self.revision = revision
+            self.result = 'off'
+            self.action = self.runner = self.reason = None
+            self.last_hit = self.last_timeout = self.quantity = None
+            self.attempt = self.episode = self.delay_ms = self.retries = 0
+            return self.status()
         kind, ident = data['kind'], int(data['id'])
         if not ((kind == 'order' and ident in ORDER_NAMES) or
                 (kind == 'item' and ident in ITEM_IDS)):
@@ -79,8 +109,6 @@ class Arena:
         if (type(delay) is not int or not 0 <= delay <= 60000 or
                 type(retries) is not int or not 0 <= retries <= 10):
             raise ValueError('invalid arena timing')
-        supplied = data.get('series_profile')
-        self.legacy = supplied is None
         if supplied is None:
             profile = new_arena_profile()
             profile['steps'] = [dict(profile['steps'][0], kind=kind, id=ident,
@@ -97,6 +125,7 @@ class Arena:
                 row['radius'] = None
 
         self.close()
+        self.legacy = supplied is None
         self.delay_ms, self.retries = delay, retries
         self.attempt = self.episode = 0
         self.reason = None
@@ -223,9 +252,14 @@ class Arena:
                     self._finish(session, 'failed')
                     LOG.exception('Arena series callback failed')
 
+        def launch():
+            if self.timer is handle:
+                task = asyncio.create_task(resume())
+                self._resume_tasks.add(task)
+                task.add_done_callback(self._resume_tasks.discard)
+
         delay = max(0.0, due / 1000 - time.monotonic())
-        handle = asyncio.get_running_loop().call_later(
-            delay, lambda: asyncio.create_task(resume()))
+        handle = asyncio.get_running_loop().call_later(delay, launch)
         self.timer = handle
 
     def _resolve(self, session, now, result, reason=None):

@@ -229,6 +229,131 @@ class StatePersistenceTests(unittest.TestCase):
 
 
 class ConfigurationGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stale_session_writes_are_rejected_without_side_effects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            relay = Relay('x' * 64, '127.0.0.1', 722, 843, 18724,
+                          '127.0.0.1', 722, '127.0.0.1',
+                          Path(folder) / 'state.json')
+
+            class Automation:
+                async def configure(self, _profile):
+                    raise AssertionError('stale config applied')
+
+                def set_group_state(self, *_args):
+                    raise AssertionError('stale group state applied')
+
+                def stop_all(self):
+                    raise AssertionError('stale stop applied')
+
+                def set_repair(self, *_args):
+                    raise AssertionError('stale repair applied')
+
+            session = SimpleNamespace(
+                uid=42, id='current', closed=False, automation=Automation(),
+                automation_configured=True)
+            relay.sessions['current'] = session
+            profile = relay.profile_for(42)
+            profile.update(groups=[{'name': 'old', 'actions': []}],
+                           group_hash='old', armed=set(),
+                           state_revision=4, repair_revision=6)
+            requests = (
+                ('/v1/arm', {'uid': 42, 'session': 'old',
+                             'threshold': 6000}),
+                ('/v1/cancel', {'uid': 42, 'session': 'old'}),
+                ('/v1/groups/config', {'uid': 42, 'session': 'old',
+                                      'groups': [], 'armed': []}),
+                ('/v1/groups/state', {'uid': 42, 'session': 'old',
+                                     'index': 0, 'active': True,
+                                     'revision': 7}),
+                ('/v1/groups/stop', {'uid': 42, 'session': 'old',
+                                    'revision': 7}),
+                ('/v1/repair/config', {'uid': 42, 'session': 'old',
+                                      'enabled': True, 'delay_ms': 0,
+                                      'revision': 7}),
+            )
+            before = relay.profile_snapshot(42)
+            for path, data in requests:
+                with self.subTest(path=path):
+                    status, payload = await relay._request(
+                        'POST', path, json.dumps(data).encode())
+                    self.assertEqual(status, 409)
+                    self.assertEqual(payload, {'error': 'game session changed'})
+            self.assertEqual(relay.profile_for(42), before)
+
+    async def test_group_configurations_for_one_uid_are_serialized(self):
+        with tempfile.TemporaryDirectory() as folder:
+            relay = Relay('x' * 64, '127.0.0.1', 722, 843, 18724,
+                          '127.0.0.1', 722, '127.0.0.1',
+                          Path(folder) / 'state.json')
+            first_entered = asyncio.Event()
+            release_first = asyncio.Event()
+
+            class Automation:
+                def __init__(self):
+                    self.names = []
+
+                async def configure(self, profile):
+                    self.names.append(profile['groups'][0]['name'])
+                    if len(self.names) == 1:
+                        first_entered.set()
+                        await release_first.wait()
+
+                def status(self):
+                    return {'armed': [], 'catalog_revision': 1}
+
+            automation = Automation()
+            session = SimpleNamespace(uid=42, id='fixture', closed=False,
+                                      automation=automation,
+                                      automation_configured=True)
+            relay.sessions['fixture'] = session
+
+            def body(name):
+                return json.dumps({'uid': 42, 'groups': [
+                    {'name': name, 'actions': []}], 'armed': []}).encode()
+
+            first = asyncio.create_task(
+                relay._request('POST', '/v1/groups/config', body('first')))
+            await first_entered.wait()
+            second = asyncio.create_task(
+                relay._request('POST', '/v1/groups/config', body('second')))
+            await asyncio.sleep(0)
+            self.assertEqual(automation.names, ['first'])
+            release_first.set()
+            self.assertEqual((await first)[0], 200)
+            self.assertEqual((await second)[0], 200)
+            self.assertEqual(automation.names, ['first', 'second'])
+            self.assertEqual(relay.profile_for(42)['groups'][0]['name'], 'second')
+
+    async def test_failed_group_configuration_restores_previous_profile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            relay = Relay('x' * 64, '127.0.0.1', 722, 843, 18724,
+                          '127.0.0.1', 722, '127.0.0.1',
+                          Path(folder) / 'state.json')
+            previous = relay.profile_for(42)
+            previous['groups'] = [{'name': 'old', 'actions': []}]
+            previous['group_hash'] = 'old'
+
+            class Automation:
+                def __init__(self):
+                    self.calls = []
+
+                async def configure(self, profile):
+                    self.calls.append(profile['groups'][0]['name'])
+                    if len(self.calls) == 1:
+                        raise RuntimeError('fixture')
+
+            automation = Automation()
+            relay.sessions['fixture'] = SimpleNamespace(
+                uid=42, id='fixture', closed=False, automation=automation,
+                automation_configured=True)
+            body = json.dumps({'uid': 42, 'groups': [
+                {'name': 'new', 'actions': []}], 'armed': []}).encode()
+            with self.assertRaises(RuntimeError):
+                await relay._request('POST', '/v1/groups/config', body)
+            self.assertIs(relay.profile_for(42), previous)
+            self.assertEqual(relay.profile_for(42)['groups'][0]['name'], 'old')
+            self.assertEqual(automation.calls, ['new', 'old'])
+
     async def test_empty_runtime_state_is_not_saved_before_profile_loads(self):
         class FakeRelay:
             def __init__(self):

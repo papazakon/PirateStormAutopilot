@@ -1,0 +1,193 @@
+"""Offline control revisions with mock handlers and temporary state files."""
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from server import GameSession, Relay, SettingsUnavailable
+
+
+class RevisionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'state.json'
+        self.restart()
+
+    def restart(self):
+        self.relay = Relay('x' * 40, 'fixture', 0, 0, 0, 'fixture', 0, None, self.path)
+        self.session = s = GameSession(self.relay, 'fixture', None, None)
+        s.uid = 42
+        s.arm = AsyncMock(return_value='waiting_for_selection')
+        s.cancel = AsyncMock()
+        s.automation = SimpleNamespace(configure=AsyncMock(), status=lambda: {})
+        self.relay.sessions[s.id] = s
+
+    async def post(self, path, **fields):
+        body = json.dumps({'uid': 42, 'session': self.session.id, **fields}).encode()
+        status, reply = await self.relay._request('POST', path, body)
+        self.assertEqual(status, 200, reply)
+        return reply
+
+    async def groups(self, name, **fields):
+        return await self.post('/v1/groups/config', groups=[{'name': name}], **fields)
+
+    async def status(self):
+        code, reply = await self.relay._request('GET', '/v1/status', b'')
+        self.assertEqual(code, 200)
+        return reply['sessions'][0]
+
+    async def test_group_revision_is_persistent_and_independent_of_activation(self):
+        self.relay.profile_for(42)['state_revision'] = 99
+        first = await self.groups('first', revision=5)
+        self.assertEqual(first['automation']['groups_revision'], 5)
+        original = self.path.read_bytes()
+        self.assertEqual(await self.groups('duplicate', revision=5), first)
+        old = await self.groups('old', revision=2)
+        self.assertTrue(old['stale'])
+        self.assertEqual(old['automation']['groups_revision'], 5)
+        self.assertEqual(self.path.read_bytes(), original)
+        await self.groups('first', revision=7)
+        self.session.automation.configure.assert_awaited_once()
+        self.restart()
+        status = (await self.status())['automation']
+        self.assertEqual(status['groups_revision'], 7)
+        self.assertEqual(status['state_revision'], 99)
+        self.assertTrue((await self.groups('late', revision=6))['stale'])
+        self.session.automation.configure.assert_not_awaited()
+        await self.groups('next', revision=8)
+        self.assertEqual(self.relay.profile_for(42)['groups'][0]['name'], 'next')
+        self.session.automation.configure.assert_awaited_once()
+
+    async def test_failed_configuration_does_not_consume_a_revision(self):
+        await self.groups('first', revision=5)
+        configure = self.session.automation.configure
+        configure.side_effect = [ValueError('bad config'), None, None]
+        with self.assertRaisesRegex(ValueError, 'bad config'):
+            await self.groups('next', revision=6)
+        self.assertEqual(self.relay.profile_for(42)['groups_revision'], 5)
+        self.assertEqual((await self.groups('next', revision=6))['automation']['groups_revision'], 6)
+
+    async def test_failed_save_can_be_retried_without_reconfiguring(self):
+        with patch.object(self.relay._profile_store, 'save', side_effect=OSError('busy')):
+            with self.assertRaises(SettingsUnavailable):
+                await self.groups('first', revision=4)
+        self.assertTrue(self.relay.state_dirty)
+        await self.groups('first', revision=4)
+        self.session.automation.configure.assert_awaited_once()
+        self.assertFalse(self.relay.state_dirty)
+        self.restart()
+        self.assertEqual(self.relay.profile_for(42)['groups_revision'], 4)
+
+    async def test_arm_and_cancel_share_one_revision_without_altering_fire_count(self):
+        self.session.finisher_fire_revision = 27
+        first = await self.post('/v1/arm', threshold=900, revision=11)
+        self.assertEqual(first['finisher_revision'], 11)
+        self.assertEqual(await self.post('/v1/arm', threshold=700, revision=11), first)
+        self.assertTrue((await self.post('/v1/cancel', revision=10))['stale'])
+        self.session.cancel.assert_not_awaited()
+        stop = await self.post('/v1/cancel', revision=12)
+        self.assertEqual(await self.post('/v1/cancel', revision=12), stop)
+        late = await self.post('/v1/arm', threshold=300, revision=11)
+        self.assertTrue(late['stale'])
+        self.assertEqual(late['finisher_revision'], 12)
+        self.session.arm.assert_awaited_once()
+        self.session.cancel.assert_awaited_once()
+        row = await self.status()
+        self.assertEqual(row['finisher_revision'], 12)
+        self.assertEqual(row['finisher_fire_revision'], 27)
+        self.restart()
+        self.assertEqual((await self.status())['finisher_revision'], 0)
+
+    async def test_concurrent_duplicate_returns_original_result_once(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(*args):
+            entered.set()
+            await release.wait()
+            self.session.finisher_fire_revision += 1
+            return 'armed'
+
+        self.session.arm.side_effect = handler
+        first = asyncio.create_task(self.post('/v1/arm', threshold=200, revision=8))
+        await asyncio.wait_for(entered.wait(), 1)
+        second = asyncio.create_task(self.post('/v1/arm', threshold=200, revision=8))
+        await asyncio.sleep(0)
+        release.set()
+        result, duplicate = await asyncio.wait_for(asyncio.gather(first, second), 1)
+        self.session.arm.assert_awaited_once()
+        self.assertTrue(result['completed'])
+        self.assertEqual(duplicate, result)
+
+    async def test_failed_handler_leaves_revision_available_to_retry(self):
+        self.session.cancel.side_effect = [OSError('failed'), None]
+        with self.assertRaises(OSError):
+            await self.post('/v1/cancel', revision=5)
+        self.assertEqual(self.session.finisher_revision, 0)
+        reply = await self.post('/v1/cancel', revision=5)
+        self.assertEqual(reply['finisher_revision'], 5)
+
+    async def test_delayed_edit_cannot_reach_a_replaced_session(self):
+        body = json.dumps({'uid': 42, 'session': 'fixture', 'revision': 8}).encode()
+        async with self.session.finisher_lock:
+            waiting = asyncio.create_task(self.relay._request('POST', '/v1/cancel', body))
+            await asyncio.sleep(0)
+            self.relay.sessions['fixture'] = SimpleNamespace(uid=42, id='fixture', closed=False)
+        code, reply = await asyncio.wait_for(waiting, 1)
+        self.assertEqual((code, reply), (409, {'error': 'game session changed'}))
+        self.session.cancel.assert_not_awaited()
+        self.assertEqual(self.session.finisher_revision, 0)
+
+    async def test_delayed_older_group_config_does_not_overwrite_newer_inflight(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def configure(profile):
+            entered.set()
+            await release.wait()
+
+        self.session.automation.configure.side_effect = configure
+        latest = asyncio.create_task(self.groups('latest', revision=20))
+        await asyncio.wait_for(entered.wait(), 1)
+        earlier = asyncio.create_task(self.groups('earlier', revision=19))
+        await asyncio.sleep(0)
+        release.set()
+        _, stale = await asyncio.wait_for(asyncio.gather(latest, earlier), 1)
+        self.assertTrue(stale['stale'])
+        self.session.automation.configure.assert_awaited_once()
+        self.restart()
+        self.assertEqual(self.relay.profile_for(42)['groups_revision'], 20)
+        self.assertEqual(self.relay.profile_for(42)['groups'][0]['name'], 'latest')
+
+    async def test_legacy_requests_apply_without_reducing_revision_floor(self):
+        await self.groups('first', revision=8)
+        await self.groups('legacy')
+        await self.groups('late', revision=7)
+        await self.post('/v1/arm', threshold=900, revision=3)
+        result = await self.post('/v1/cancel')
+        self.assertEqual(result, {'state': 'cancelled', 'session': self.session.id})
+        await self.post('/v1/arm', threshold=800, revision=2)
+        self.session.arm.assert_awaited_once()
+        self.session.cancel.assert_awaited_once()
+        row = await self.status()
+        self.assertEqual(row['automation']['groups_revision'], 8)
+        self.assertEqual(row['finisher_revision'], 3)
+        self.assertEqual(self.relay.profile_for(42)['groups'][0]['name'], 'legacy')
+
+    async def test_malformed_revision_never_enters_legacy_path(self):
+        for revision in (None, True, 0, -2, 1.5, '7'):
+            for path in ('/v1/arm', '/v1/cancel', '/v1/groups/config'):
+                with self.subTest(path=path, revision=revision):
+                    with self.assertRaises(ValueError):
+                        await self.post(path, threshold=500, revision=revision)
+        self.session.arm.assert_not_awaited()
+        self.session.cancel.assert_not_awaited()
+        self.session.automation.configure.assert_not_awaited()
+        self.assertFalse(self.path.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

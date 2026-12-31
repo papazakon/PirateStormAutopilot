@@ -69,7 +69,7 @@ def validate_group(source):
         'skip_active': True if permanent else bool(source.get('skip_active', True)),
         'threshold': (0 if permanent else
                       max(0, min(300, int(source.get('threshold', 20))))),
-        'safe_gap_ms': max(800, min(10000, int(source.get('safe_gap_ms', 850)))),
+        'safe_gap_ms': max(801, min(10000, int(source.get('safe_gap_ms', 801)))),
         'burst_center_ms': center,
         'burst_side_count': side_count,
         'burst_step_ms': step,
@@ -116,7 +116,7 @@ class GroupController:
         self.accepted_send_mono = None
         # Accepted requests outside the currently executing group (manual
         # clicks, another armed group or another bot subsystem) still start
-        # the same server-wide 800 ms gate and the accepted order's own
+        # the same server-wide 801 ms gate and the accepted order's own
         # cooldown. Keep their exact outgoing packet time as a shared anchor.
         self.external_sends = {}
         self.accepted_send_by_key = {}
@@ -132,7 +132,9 @@ class GroupController:
         self.last_global_seen_mono = 0.0
         self.fast_poll_until = 0.0
         self.load()
-        threading.Thread(target=self._repeat_loop, daemon=True).start()
+        repeat = threading.Thread(target=self._repeat_loop, daemon=True)
+        self._workers = {repeat}
+        repeat.start()
 
     @property
     def armed_index(self):
@@ -504,7 +506,7 @@ class GroupController:
 
     def trigger(self, index, send, *, require_armed=False):
         with self.keeper.lock:
-            if self.busy or not 0 <= index < len(self.groups):
+            if not self.keeper.running or self.busy or not 0 <= index < len(self.groups):
                 return False
             if require_armed and index not in self.armed_indices:
                 return False
@@ -517,9 +519,22 @@ class GroupController:
             one_shot = index in self.one_shot_indices
             self.busy_name = group['name']
             self.keeper.note('Группа ' + group['name'] + ': старт')
-        threading.Thread(target=self._run, args=(group, send, one_shot, reference),
-                         daemon=True).start()
+            # Register and start under the same lock used by stop(), so a
+            # closing owner cannot miss a worker between creation and start.
+            self._workers = {worker for worker in self._workers if worker.is_alive()}
+            worker = threading.Thread(target=self._run,
+                                      args=(group, send, one_shot, reference),
+                                      daemon=True)
+            worker.start()
+            self._workers.add(worker)
         return True
+
+    def join_workers(self):
+        """Only after the keeper has stopped. Called off the asyncio loop."""
+        with self.keeper.lock:
+            workers = tuple(self._workers)
+        for worker in workers:
+            worker.join()
 
     def stop(self):
         with self.keeper.lock:

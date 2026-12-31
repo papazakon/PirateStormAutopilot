@@ -71,6 +71,8 @@ class ServerAutomation:
         self.profile = None
         self.configured = False
         self.closed = False
+        self._group_futures = set()
+        self._group_tasks = set()
         self.last_rtt_update = 0.0
         self.repair_health_issue = ''
         self.repair_health_issue_logged_at = 0.0
@@ -79,30 +81,46 @@ class ServerAutomation:
         loop = asyncio.get_running_loop()
         self.keeper.armed_changed = lambda: loop.call_soon_threadsafe(self._publish_armed)
 
-    def _send_from_group_thread(self, _path, payload):
+    async def _owned_group_send(self, payload, cancelled):
         if self.closed or self.session.closed:
             return {'ok': False, 'error': 'game session closed'}
-        cancelled = self.groups.cancel
-        future = asyncio.run_coroutine_threadsafe(
-            self.session.send_automation_messages(payload.get('messages', []),
-                                                  source='group',
-                                                  send_at_mono=payload.get(
-                                                      'send_at_mono'),
-                                                  cancelled=cancelled),
-            self.session.relay.loop)
+        task = asyncio.current_task()
+        self._group_tasks.add(task)
+        try:
+            return await self.session.send_automation_messages(
+                payload.get('messages', []), source='group',
+                send_at_mono=payload.get('send_at_mono'), cancelled=cancelled)
+        finally:
+            self._group_tasks.discard(task)
+
+    def _send_from_group_thread(self, _path, payload):
+        with self.keeper.lock:
+            if self.closed or self.session.closed:
+                return {'ok': False, 'error': 'game session closed'}
+            future = asyncio.run_coroutine_threadsafe(
+                self._owned_group_send(payload, self.groups.cancel),
+                self.session.relay.loop)
+            self._group_futures.add(future)
         try:
             return future.result(timeout=3)
         except Exception as error:
             future.cancel()
             return {'ok': False, 'error': type(error).__name__}
+        finally:
+            with self.keeper.lock:
+                self._group_futures.discard(future)
 
     async def configure(self, profile):
+        if self.closed:
+            return
         self.configured = False
         self.profile = profile
         self.groups.stop()
         deadline = time.monotonic() + 1.0
-        while self.groups.busy and time.monotonic() < deadline:
+        while not self.closed and self.groups.busy and time.monotonic() < deadline:
             await asyncio.sleep(.01)
+        if self.closed:
+            return
         with self.keeper.lock:
             self.groups.groups = [validate_group(row)
                                   for row in profile.get('groups', [])[:30]]
@@ -352,8 +370,13 @@ class ServerAutomation:
                                      decision == 'response_timeout')
                     if message_id is not None:
                         payload = bytes(1) if message_id == 1070 else b''
-                        result = await self.session._inject_locked(
-                            [(message_id, payload)], 'repair')
+                        try:
+                            result = await self.session._inject_locked(
+                                [(message_id, payload)], 'repair')
+                        except Exception as error:
+                            # The transport may raise instead of returning an
+                            # error. Share the existing failure and retry path.
+                            result = {'ok': False, 'error': type(error).__name__}
                         if not result.get('ok'):
                             self.repair.send_failed()
                             self.session.relay.warning(
@@ -398,10 +421,25 @@ class ServerAutomation:
                         break
 
     def close(self):
-        self.closed = True
-        self.keeper.running = False
-        self.groups.stop()
+        with self.keeper.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.configured = False
+            self.keeper.running = False
+            self.groups.stop()
+            pending = tuple(self._group_futures)
+        for future in pending:
+            future.cancel()
         self.repair_task.cancel()
+
+    async def wait_closed(self):
+        await asyncio.gather(self.repair_task, return_exceptions=True)
+        await asyncio.to_thread(self.groups.join_workers)
+        # A cancelled thread-safe future can complete before the loop task's
+        # finally block. Wait for that cleanup before exposing another owner.
+        if self._group_tasks:
+            await asyncio.gather(*tuple(self._group_tasks), return_exceptions=True)
 
 
 def canonical_groups(rows):
