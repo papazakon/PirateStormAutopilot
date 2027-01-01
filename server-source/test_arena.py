@@ -410,6 +410,36 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await batch(802)
         self.assertEqual(self.out[2:], [(1130, struct.pack('>h', 59))])
 
+    async def test_live_edit_does_not_cancel_or_repeat_sent_step(self):
+        batch = self.stun_case()
+        await batch(0, hit(42))
+        old = self.a.timer
+        data = dict(self.series_config(gap_ms=950), revision=2, single=False)
+        self.a.configure(data, session=self.s)
+        self.assertTrue(old.cancelled())
+        self.assertIsNotNone(self.a.timer)
+        await batch(20, (1133, struct.pack('>hi', 46, 9)))
+        await batch(940)
+        self.assertEqual(len(self.out), 1)
+        await batch(951)
+        self.assertEqual(self.out[-1], (1130, struct.pack('>h', 59)))
+        self.assertEqual(len(self.out), 2)
+        data = dict(data, revision=3, series_profile=new_arena_profile())
+        data['series_profile']['steps'] = data['series_profile']['steps'][:1]
+        self.assertTrue(self.a.configure(data, session=self.s)['next_sequence_pending'])
+        self.assertEqual(self.a.runner.current[:2], ('item', 59))
+        self.a._finish(self.s, 'cancelled')
+        self.assertEqual(len(self.a.runner.rows), 1)
+
+    async def test_unrelated_data_preserves_existing_deadline_timer(self):
+        batch = self.stun_case()
+        await batch(0, hit(42))
+        timer = self.a.timer
+        self.assertIsNotNone(timer)
+        await batch(30, effect_on(89, 7))
+        self.assertIs(self.a.timer, timer)
+        self.assertFalse(timer.cancelled())
+
     async def test_order_timeout_during_stun_retries_on_release_only(self):
         order = dict(new_arena_profile()['steps'][0], kind='order', id=5)
         batch = self.stun_case(steps=[order], step_retries=1)

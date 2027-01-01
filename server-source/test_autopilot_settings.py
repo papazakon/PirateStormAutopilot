@@ -34,15 +34,16 @@ class AutopilotSettingsTests(unittest.TestCase):
         self.assertEqual(value['route_radius'], 400)
         self.assertEqual(normalize_autopilot_settings(value), value)
 
-    def test_previous_defaults_migrate_but_custom_values_are_preserved(self):
-        migrated = normalize_autopilot_settings({
+    def test_explicit_values_matching_previous_defaults_survive_reload(self):
+        explicit = normalize_autopilot_settings({
             'target_acquire_ms': [600, 1000],
             'target_switch_ms': [600, 1000],
             'idle_chance_percent': 10,
         })
-        self.assertEqual(migrated['target_acquire_ms'], [400, 700])
-        self.assertEqual(migrated['target_switch_ms'], [400, 700])
-        self.assertEqual(migrated['idle_chance_percent'], 5)
+        self.assertEqual(explicit['target_acquire_ms'], [600, 1000])
+        self.assertEqual(explicit['target_switch_ms'], [600, 1000])
+        self.assertEqual(explicit['idle_chance_percent'], 10)
+        self.assertEqual(normalize_autopilot_settings(explicit), explicit)
         custom = normalize_autopilot_settings({
             'target_acquire_ms': [250, 900],
             'target_switch_ms': [300, 850],
@@ -51,6 +52,13 @@ class AutopilotSettingsTests(unittest.TestCase):
         self.assertEqual(custom['target_acquire_ms'], [250, 900])
         self.assertEqual(custom['target_switch_ms'], [300, 850])
         self.assertEqual(custom['idle_chance_percent'], 7)
+
+    def test_every_integer_percentage_survives_partial_config(self):
+        for chance in range(101):
+            settings = normalize_autopilot_settings({'idle_chance_percent': chance})
+            self.assertEqual(settings['idle_chance_percent'], chance)
+            self.assertEqual(settings['target_acquire_ms'], [400, 700])
+            self.assertEqual(settings['target_switch_ms'], [400, 700])
 
     def test_zero_target_delay_means_immediate(self):
         value = default_autopilot_settings()

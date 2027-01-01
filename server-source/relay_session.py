@@ -417,8 +417,15 @@ class GameSession(FinisherMixin):
                     task.result()
                 except (OSError, ProtocolError, asyncio.TimeoutError) as error:
                     if not self._drain_timed_out.is_set():
+                        # ProtocolError has a fixed set of local reasons. Never
+                        # include payload, peer address or arbitrary exceptions.
+                        reason = str(error) if isinstance(error, ProtocolError) else None
                         self.relay.event('connection_error', session=self.id,
-                                         error=type(error).__name__)
+                                         error=type(error).__name__,
+                                         direction='up' if task is upload else 'down',
+                                         reason=reason if reason in (
+                                             'invalid game frame header', 'invalid game frame size',
+                                             'client buffer overflow', 'server buffer overflow') else None)
         finally:
             for task in tasks:
                 if not task.done():

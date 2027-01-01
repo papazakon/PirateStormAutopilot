@@ -87,6 +87,18 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['autopilot_revision'], 4)
         self.assertTrue(status['autopilot']['enabled'])
 
+    async def test_user_timings_and_chance_survive_live_update_and_restart(self):
+        config = dict(enabled=True, mode='bonus_fast', target_acquire_ms=[600, 1000],
+                      target_switch_ms=[600, 1000], idle_chance_percent=10)
+        reply = await self.post('/v1/autopilot/config', revision=1, settings=config)
+        applied = reply['automation']['autopilot']
+        self.session.automation.set_autopilot.assert_called_once_with(applied)
+        self.restart()
+        restored = (await self.status())['automation']['autopilot']
+        for key, value in config.items():
+            self.assertEqual(applied[key], value)
+            self.assertEqual(restored[key], value)
+
     async def test_autopilot_disable_and_session_conflict_report_ownership(self):
         enabled = {'enabled': True, 'mode': 'bonus_fast'}
         started = await self.post('/v1/autopilot/config', revision=1,

@@ -53,7 +53,9 @@ class Arena:
         self.result = 'off'
         self.action = None
         self.runner = None
+        self._next_runner = None
         self.timer = None
+        self._wake_key = None
         self._resume_tasks = set()
         self.attempt = self.episode = 0
         self.reason = self.source = None
@@ -77,6 +79,8 @@ class Arena:
                     task.cancel()
         if self.runner:
             self.runner.stop()
+        if self._next_runner is not None:
+            self.runner, self._next_runner = self._next_runner, None
         self._stun_hint_until = 0
         self.source = None
 
@@ -98,7 +102,7 @@ class Arena:
             log('arena_' + event, session=session.id, revision=self.revision,
                 episode=self.episode, action=self.action, attempt=self.attempt, **fields)
 
-    def configure(self, data):
+    def configure(self, data, *, session=None):
         revision = int(data['revision'])
         if revision <= self.revision:
             return self.status()
@@ -140,13 +144,30 @@ class Arena:
                 row['guard'] = False
                 row['radius'] = None
 
+        replacement = ArenaSeries(profile, CATALOG, targeted)
+        if (session is not None and self.enabled and data['enabled'] is True
+                and supplied is not None and not self.legacy
+                and self.runner and self.runner.target is not None):
+            # Never reinterpret a response for an item as the result of a
+            # different item. A changed action list starts on the next hit.
+            if [r[:2] for r in replacement.rows] == [r[:2] for r in self.runner.rows]:
+                self.runner.update_settings(replacement)
+                self._next_runner = None
+            else:
+                self._next_runner = replacement
+            self.single = data.get('single') is not False
+            self.players_only = data.get('players_only') is not False
+            self.delay_ms, self.retries = delay, retries
+            self.revision = revision
+            self._schedule(session)
+            return self.status()
         self.close()
         self.legacy = supplied is None
         self.delay_ms, self.retries = delay, retries
         self.attempt = self.episode = 0
         self.reason = None
         self.action = tuple(profile['steps'][0][key] for key in ('kind', 'id'))
-        self.runner = ArenaSeries(profile, CATALOG, targeted)
+        self.runner = replacement
         self.enabled = data['enabled'] is True
         self.single = data.get('single') is not False
         self.players_only = data.get('players_only') is not False
@@ -167,6 +188,7 @@ class Arena:
             reason=self.reason,
             series_index=(runner.index if runner and runner.target is not None else None),
             series_target=(runner.target if runner else None),
+            next_sequence_pending=self._next_runner is not None,
             waiting_protection=bool(runner and runner.waiting),
             waiting_stun=bool(runner and runner.stunned),
             last_timeout=self.last_timeout,
@@ -248,13 +270,17 @@ class Arena:
         return max(global_at, personal_at)
 
     def _schedule(self, session):
+        runner = self.runner
+        due = runner.wake_at if runner and runner.target is not None else None
+        key = (self.revision, self.episode, due)
+        if self.timer and self._wake_key == key and not self.timer.cancelled():
+            return
         if self.timer:
             self.timer.cancel()
             self.timer = None
-        runner = self.runner
-        if not runner or runner.target is None or runner.wake_at is None:
+        if due is None:
             return
-        revision, episode, due = self.revision, self.episode, runner.wake_at
+        revision, episode, due = self._wake_key = key
 
         async def resume():
             async with session.upstream_lock:

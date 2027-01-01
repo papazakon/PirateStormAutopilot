@@ -6,12 +6,25 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.39` is `2027.01.01.38`.
+The release baseline for `2027.01.01.40` is `2027.01.01.39`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Explicit autopilot settings survive normalization, saving and restart. Only
+  missing values and explicit resets select defaults.
+- Active edits publish on the next UI turn. A lost control response can be
+  reconciled using a fresh status for the same session and feature revision.
+  Recovery must never enable a completed or released action.
+- Repair HP reconciliation uses a uniquely matched local player even before
+  the finisher has bound a player. Keep authoritative HP on the server.
+- Arena settings retain an ongoing episode and its send timestamps. A new
+  action list takes effect on the next episode. Confirmed activation without
+  an impact result cannot consume the same step twice.
+- Control logs record known operations, numeric revisions, elapsed time and
+  bounded outcomes. Keep request contents and authorization out of logs.
 
 - ArenaSeries gates casts and counters on own stun, independently of target
   protection. A confirmed stun waits for removal. A stun refusal alone waits

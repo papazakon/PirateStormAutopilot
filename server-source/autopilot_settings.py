@@ -90,11 +90,8 @@ def normalize_autopilot_settings(value=None):
     result['bonus_strategy'] = 'fast_center'
     for name, (low, high) in _RANGES.items():
         raw = value.get(name, DEFAULT_AUTOPILOT_SETTINGS[name])
-        # Migrate only the exact defaults used by the previous published
-        # build.  Any other pair is an explicit user choice and is preserved.
-        if (name in ('target_acquire_ms', 'target_switch_ms') and
-                raw == [600, 1000]):
-            raw = [400, 700]
+        # An explicitly supplied timing remains valid even when it happens
+        # to match the defaults of a previous release.
         result[name] = _range(raw, low, high, name)
     # Old clients used the upper patrol bound for a separate route calculation.
     # Preserve that calculation when migrating a saved profile or editing patrol.
@@ -112,8 +109,6 @@ def normalize_autopilot_settings(value=None):
     idle_chance = value.get(
         'idle_chance_percent',
         DEFAULT_AUTOPILOT_SETTINGS['idle_chance_percent'])
-    if idle_chance == 10:
-        idle_chance = 5
     result['idle_chance_percent'] = _integer(
         idle_chance, 0, 100, 'idle_chance_percent')
     result['center_radius'] = _integer(

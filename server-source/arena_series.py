@@ -138,6 +138,7 @@ class ArenaSeries:
         self.target = self.pending = self.deadline = None
         self.index = self.tries = 0
         self.started = self.sent = None
+        self.interval = None
         self.waiting = self.counter_done = False
         self.until = None
         self.accepted = False
@@ -173,7 +174,24 @@ class ArenaSeries:
         if self.pending is None and self.deadline is not None:
             self.deadline = max(self.deadline, due)
 
-    def _next(self, due):
+    def update_settings(self, replacement):
+        """Retain the in-flight action and the time of its original send."""
+        self.profile, self.rows = replacement.profile, replacement.rows
+        if self.pending is not None:
+            self.deadline = self.sent + self.profile["result_timeout_ms"]
+        elif self.current is not None and not self.tries:
+            if self.index == 0:
+                self.deadline = self.started + self.current[2]
+            elif self.interval:
+                gap = self.profile["gap_ms"]
+                delay = max(gap, self.current[2]) if self.interval == "hit" else gap
+                self.deadline = self.sent + delay
+        # A guard edit can release a wait without another incoming event.
+        self.waiting = False
+        self.until = None
+
+    def _next(self, due, interval=None):
+        self.interval = interval
         self.pending = None
         self.accepted = False
         self.waiting = False
@@ -197,6 +215,11 @@ class ArenaSeries:
         if not self.profile["counter"] or self.counter_done or ammo is None:
             return []
         self.counter_done = True
+        if self.stunned:
+            # The opening item can be skipped while our ship is stunned.
+            # Retain the independent shot without starting its timeout.
+            self.counter_retry = (ammo, 1)
+            return []
         return [self._counter(now, ammo, 1)]
 
     def skip_current(self, now, reason):
@@ -269,11 +292,11 @@ class ArenaSeries:
             self.bypass_global_once = self.target is not None
             return "skipped" if self.target is not None else "done"
         if result == "miss":
-            self._next(sent + self.profile["gap_ms"])
+            self._next(sent + self.profile["gap_ms"], "gap")
             return "advanced" if self.target is not None else "done"
         next_delay = (max(self.profile["gap_ms"], self.rows[self.index + 1][2])
                       if self.index + 1 < len(self.rows) else 0)
-        self._next(sent + next_delay)
+        self._next(sent + next_delay, "hit")
         return "advanced" if self.target is not None else "done"
 
     def advance(self, now, *, distance=None, effects=None, ammo=None, available=True,
@@ -315,13 +338,29 @@ class ArenaSeries:
                                 "target": target, "attempt": attempt, "sent_at": sent,
                                 "elapsed_ms": now - sent,
                                 "timeout_ms": self.profile["result_timeout_ms"]})
-            if not self.stunned:
+            if self.stunned and self.accepted:
+                return actions
+            if self.accepted or personal_ready_at > now + .001 or missing:
+                # The impact is unknown. An accepted activation or a known
+                # personal cooldown must not generate a second consumption.
+                # Preserve the shared window from the actual accepted write.
+                due = max(now, sent + self.profile["gap_ms"]) if self.accepted else now
+                self._timed_out.discard(serial)
+                self.pending = None
+                reason = ("personal_cooldown" if personal_ready_at > now + .001
+                          else "missing" if missing else "activation_confirmed")
+                actions.append({"event": "skip", "at": now, "slot": slot,
+                                "reason": reason, "action": self.current[:2]})
+                self._next(due, "gap" if self.accepted else None)
+            elif not self.stunned:
                 self.resolve(now, serial, target, "timeout")
             return actions
         if now < self.deadline:
             return actions
 
         kind, ident, _delay, guard, radius, opening = self.current
+        if missing or personal_ready_at > now + .001:
+            return actions + self.skip_current(now, "missing" if missing else "personal_cooldown")
         active = [] if effects is not None else [None]
         if guard and effects is not None:
             for effect in PROTECTION_EFFECTS.intersection(effects):
@@ -332,11 +371,7 @@ class ArenaSeries:
                     active.append(end)
         self.waiting = bool(guard and active)
         self.until = max(active) if self.waiting and None not in active else None
-        if self.stunned:
-            return actions
-        if missing or personal_ready_at > now + .001:
-            return actions + self.skip_current(now, "missing" if missing else "personal_cooldown")
-        if self.waiting:
+        if self.stunned or self.waiting:
             return actions
         if ready_at > now + .001 and not self.bypass_global_once:
             # Opening policy only decides whether to start the first action.

@@ -28,6 +28,49 @@ except ImportError:
 
 LOG = logging.getLogger('ps-game-relay')
 
+_WRITES = {
+    '/v1/arm': 'finisher', '/v1/cancel': 'finisher',
+    '/v1/groups/config': 'groups', '/v1/groups/state': 'state',
+    '/v1/groups/stop': 'state', '/v1/autopilot/config': 'autopilot',
+    '/v1/repair/config': 'repair', '/v1/arena/config': 'arena',
+}
+
+
+def _control_log(path, code, payload, body, elapsed):
+    """Only log known operations, numeric revisions and bounded reason codes."""
+    feature = _WRITES.get(path)
+    if not feature and code < 400:
+        return
+    requested = applied = None
+    if feature:
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            data = None
+        if isinstance(data, dict) and type(data.get('revision')) is int:
+            requested = data['revision']
+        key = feature + '_revision'
+        applied = payload.get(key, payload.get('revision', (payload.get('automation') or {}).get(key)))
+        if type(applied) is not int:
+            applied = None
+    if code >= 400:
+        reason = payload.get('error')
+        outcome = {'game session changed': 'session_changed',
+                   'waiting for game state': 'not_ready',
+                   'settings storage unavailable': 'storage_unavailable',
+                   'TimeoutError': 'timeout', 'IncompleteReadError': 'incomplete',
+                   'ValueError': 'invalid', 'KeyError': 'missing_field',
+                   'TypeError': 'wrong_type', 'internal': 'internal'}.get(reason, 'rejected')
+    elif payload.get('stale') or (requested is not None and applied is not None and requested != applied):
+        outcome = 'stale'
+    else:
+        outcome = 'confirmed'
+    operation = path if feature or path in ('/v1/status', '/v1/repair/health',
+                                           '/v1/groups/catalog', '/v1/items/details') else 'other'
+    log = LOG.info if outcome == 'confirmed' else LOG.warning
+    log('control_result operation=%s status=%d outcome=%s requested=%s applied=%s elapsed_ms=%.1f',
+        operation, code, outcome, requested, applied, elapsed * 1000)
+
 
 def _optional_revision(data):
     """Only absence selects the legacy protocol. A malformed revision must fail."""
@@ -50,6 +93,7 @@ class RelayControl:
         return matches[0]
 
     async def _accept_control(self, reader, writer):
+        path, body, started = None, b'', time.monotonic()
         try:
             try:
                 method, raw_path, headers = await control_http.read_headers(reader)
@@ -57,8 +101,9 @@ class RelayControl:
                                            'Bearer ' + self.token):
                     code, payload = 403, {'error': 'forbidden'}
                 else:
+                    path = urlsplit(raw_path).path
                     body = await control_http.read_body(reader, headers)
-                    code, payload = await self._request(method, urlsplit(raw_path).path, body)
+                    code, payload = await self._request(method, path, body)
             except SettingsUnavailable:
                 code, payload = 503, {'error': 'settings storage unavailable'}
             except (ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError,
@@ -67,8 +112,13 @@ class RelayControl:
             except Exception:
                 LOG.exception('control error')
                 code, payload = 500, {'error': 'internal'}
+            if path is not None:
+                _control_log(path, code, payload, body, time.monotonic() - started)
             await control_http.respond(writer, code, payload)
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError) as error:
+            if path is not None:
+                LOG.warning('control_transport_error feature=%s error=%s',
+                            _WRITES.get(path, 'read_or_health'), type(error).__name__)
             transport = getattr(writer, 'transport', None)
             if transport is not None:
                 transport.abort()
@@ -112,7 +162,7 @@ class RelayControl:
                 if (session.closed or not session.automation_configured or
                         session.id != data['session'] or session.uid != int(data['uid'])):
                     return 409, {'error': 'game session changed'}
-                state = session.arena.configure(data)
+                state = session.arena.configure(data, session=session)
                 session.arena._log(session,'configured',enabled=state['enabled'],
                                    delay_ms=session.arena.delay_ms,retries=session.arena.retries,
                                    players_only=session.arena.players_only,single=session.arena.single)

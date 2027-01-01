@@ -20,6 +20,22 @@ def stream(data):
 
 
 class HttpEnvelopeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_control_log_contains_only_safe_revision_and_result(self):
+        body = b'{"revision":27,"private":"never-log-this"}'
+        for code, result, outcome in (
+                (200, {'finisher_revision': 27}, 'confirmed'),
+                (200, {'finisher_revision': 28}, 'stale'),
+                (409, {'error': 'game session changed'}, 'session_changed')):
+            adapter = Mock(_request=AsyncMock(return_value=(code, result)), token='fixture')
+            writer = Mock(drain=AsyncMock())
+            request = (b'POST /v1/arm?hidden HTTP/1.1\nAuthorization: Bearer fixture\n'
+                       b'Content-Length: %d\n\n' % len(body)) + body
+            with self.assertLogs('ps-game-relay', level='INFO') as logs:
+                await Relay._accept_control(adapter, stream(request), writer)
+            self.assertIn('outcome=' + outcome, logs.output[0])
+            self.assertIn('requested=27', logs.output[0])
+            self.assertNotRegex(str(logs.output), 'never-log-this|fixture|hidden')
+
     async def test_complete_headers_and_body(self):
         reader = stream(b'POST /mock HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}')
         method, path, headers = await control_http.read_headers(reader)

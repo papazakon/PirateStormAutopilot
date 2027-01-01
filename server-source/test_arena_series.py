@@ -86,6 +86,35 @@ class SeriesTests(unittest.TestCase):
         self.assertEqual(self.runner.resolve(30, retry["serial"], 123, "refused"), "skipped")
         self.assertEqual(self.runner.deadline, 30)
 
+    def test_missing_impact_cannot_repeat_an_accepted_rocket(self):
+        runner = self.make()
+        self.cast(0, 46)
+        rocket = self.advance(801)[0]
+        runner.resolve(850, rocket["serial"], 123, "active")
+        events = self.advance(1301)
+        self.assertEqual([e['event'] for e in events], ['timeout', 'skip'])
+        self.assertEqual(self.advance(1601), [])
+        self.cast(1602, 82)
+
+    def test_personal_cooldown_skips_even_while_stunned_and_guarded(self):
+        rocket = dict(new_arena_profile()['steps'][1], delay_ms=0)
+        runner = self.make(counter=True, steps=[rocket])
+        events = self.advance(0, personal_ready_at=60000, own_effects={7}, effects={1: None})
+        self.assertEqual([e['event'] for e in events], ['skip'])
+        self.assertEqual(events[0]['reason'], 'personal_cooldown')
+        self.assertIsNone(runner.deadline)
+        self.assertEqual(self.advance(5000, own_effects={7}), [])
+        self.assertEqual([e['event'] for e in self.advance(5001)], ['counter'])
+
+    def test_timeout_does_not_retry_when_inventory_reports_personal_cooldown(self):
+        runner = self.make()
+        self.advance(0)
+        events = self.advance(500, personal_ready_at=60000)
+        self.assertEqual(events[-1]['reason'], 'personal_cooldown')
+        self.assertEqual(runner.index, 1)
+        self.assertEqual(self.advance(500, ready_at=801), [])
+        self.cast(801, 59)
+
     def test_timeout_is_logged_then_retried(self):
         self.make()
         first = self.advance(0)[0]
