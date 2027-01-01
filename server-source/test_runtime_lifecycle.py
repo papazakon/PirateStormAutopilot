@@ -214,7 +214,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         runner = arena.runner
         arena._schedule(self.session)
         handle = arena.timer
-        arena._counter_retries.append({'old': True})
+        runner.counter_retry = (True, 2)
         draft = dict(new_arena_profile(), steps=[])
         for profile in (draft, dict(steps=[])):
             with self.assertRaises(ValueError):
@@ -232,7 +232,7 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(runner.target)
         self.assertIsNone(arena.runner)
         self.assertTrue(handle.cancelled())
-        self.assertFalse(arena._counter_retries)
+        self.assertIsNone(runner.counter_retry)
         self.assertFalse(arena.reserved())
 
     async def test_legacy_first_only_is_not_an_empty_sequence(self):

@@ -7,12 +7,12 @@ import time
 from math import hypot, isfinite
 
 if __package__:
-    from .arena_series import ArenaSeries, check_arena_profile, new_arena_profile
+    from .arena_series import ArenaSeries, STUN_EFFECTS, check_arena_profile, new_arena_profile
     from .finisher import ROCKET_IDS
     from .group_controller import ITEM_IDS, ORDER_NAMES, ORDER_NEEDS_TARGET
     from .repair_distance import _position, _route
 else:
-    from arena_series import ArenaSeries, check_arena_profile, new_arena_profile
+    from arena_series import ArenaSeries, STUN_EFFECTS, check_arena_profile, new_arena_profile
     from finisher import ROCKET_IDS
     from group_controller import ITEM_IDS, ORDER_NAMES, ORDER_NEEDS_TARGET
     from repair_distance import _position, _route
@@ -21,6 +21,9 @@ else:
 CATALOG = ({('order', ident) for ident in ORDER_NAMES} |
            {('item', ident) for ident in ITEM_IDS})
 HIT_EFFECTS = {82: {7}, 119: {53}}
+# STUNNED is message-specific, not a generic refusal number.
+ITEM_STUNNED = 15
+ATTACK_STUNNED = 16
 ARENA_TARGET_ITEMS = frozenset(ROCKET_IDS) | {119}
 LOG = logging.getLogger('ps-game-relay.arena')
 
@@ -58,7 +61,8 @@ class Arena:
         self.single = self.players_only = True
         self.legacy = True
         self.quantity = None
-        self._counter_retries = []
+        self._stun_hint_until = 0
+        self._stun_released_at = None
         self.last_timeout = None
 
     def close(self):
@@ -73,7 +77,7 @@ class Arena:
                     task.cancel()
         if self.runner:
             self.runner.stop()
-        self._counter_retries.clear()
+        self._stun_hint_until = 0
         self.source = None
 
     async def wait_closed(self):
@@ -164,6 +168,7 @@ class Arena:
             series_index=(runner.index if runner and runner.target is not None else None),
             series_target=(runner.target if runner else None),
             waiting_protection=bool(runner and runner.waiting),
+            waiting_stun=bool(runner and runner.stunned),
             last_timeout=self.last_timeout,
         )
 
@@ -308,6 +313,8 @@ class Arena:
         if action == 'item' and kind == 1131 and len(body) == 3:
             if int.from_bytes(body[:2], 'big') != ident:
                 return False
+            if body[2] == ITEM_STUNNED:
+                self._stun_refusal(session, now, runner.sent)
             return self._resolve(session, now, 'refused', body[2])
         if action == 'item' and kind == 1133 and len(body) == 6:
             if int.from_bytes(body[:2], 'big') != ident:
@@ -320,11 +327,22 @@ class Arena:
             return self._resolve(session, now, 'active')
         return False
 
+    def _stun_refusal(self, session, now, sent_ms):
+        # A late refusal cannot reinstate a stun already removed after this send.
+        if self._stun_released_at is not None and self._stun_released_at >= sent_ms:
+            return
+        if STUN_EFFECTS.isdisjoint(self.effects.get(session.uid, ())):
+            timeout = self.runner.profile['result_timeout_ms']
+            self._stun_hint_until = now * 1000 + timeout
+            self._log(session, 'stun_refusal', wait_ms=timeout)
+
     def _observe_effect(self, session, kind, body, now):
         if kind == 1081 and len(body) == 10:
             target, effect = struct.unpack_from('>II', body)
             if 0 < target < 2**31:
                 self.effects.setdefault(target, {})[effect] = None
+                if target == session.uid and effect in STUN_EFFECTS:
+                    self._stun_hint_until = 0
                 runner = self.runner
                 if (runner and runner.pending is not None and target == runner.target and
                         effect in HIT_EFFECTS.get(runner.rows[runner.index][1], set())):
@@ -336,6 +354,10 @@ class Arena:
                 active.pop(effect, None)
                 if not active:
                     self.effects.pop(target, None)
+            if target == session.uid and effect in STUN_EFFECTS:
+                self._stun_hint_until = 0
+                if not active or STUN_EFFECTS.isdisjoint(active):
+                    self._stun_released_at = now * 1000
 
     def observe(self, records, session, now):
         candidate = None
@@ -347,11 +369,19 @@ class Arena:
                     self._finish(session, 'cancelled', cause='harbor')
                 self.players.clear()
                 self.effects.clear()
+                self._stun_hint_until = 0
+                self._stun_released_at = None
                 self.last_hit = candidate = None
             elif kind in (1014, 1031) and len(body) >= 4:
                 removed, = struct.unpack_from('>I', body)
                 self.players.discard(removed)
                 self.effects.pop(removed, None)
+                if removed == session.uid:
+                    self._stun_hint_until = 0
+                    self._stun_released_at = None
+                    if self.source:
+                        self._finish(session, 'cancelled', cause='ship_removed')
+                    candidate = None
                 if candidate == removed:
                     candidate = None
                 if self.source == removed:
@@ -367,8 +397,10 @@ class Arena:
                 self._response(session, kind, body, now)
             elif kind == 1024 and len(body) == 1 and self.runner and self.runner.shot:
                 shot = self.runner.shot
-                self._counter_retries.extend(self.runner.resolve_counter(
-                    now * 1000, shot['serial'], shot['target'], 'refused'))
+                if body[0] == ATTACK_STUNNED:
+                    self._stun_refusal(session, now, shot['at'])
+                self.runner.resolve_counter(
+                    now * 1000, shot['serial'], shot['target'], 'refused', defer_retry=True)
             elif kind == 1025 and len(body) == 17:
                 source, target, _attack, ammo, _impact, _hp, flags = struct.unpack(
                     '>IIBhBiB', body)
@@ -467,16 +499,19 @@ class Arena:
             return
         available = (not session.closed and session.in_harbor is False and
                      session.player_hp != 0 and session.last_hp.get(runner.target, 1) != 0)
-        queued = self._counter_retries
-        self._counter_retries = []
+        was_stunned = runner.stunned
+        own_effects = self.effects.get(session.uid, ())
         cycles = 0
         while runner.target is not None and cycles <= len(runner.rows) + 2:
             cycles += 1
             global_at, personal_at, missing = self._timing(session, now)
-            actions = queued or runner.advance(
+            previous_pending = runner.pending
+            actions = runner.advance(
                 now * 1000,
                 distance=self._distance(session, runner.target, now),
                 effects=self._effect_snapshot(runner.target),
+                own_effects=own_effects,
+                stun_hint_until=self._stun_hint_until,
                 ammo=True,
                 available=available,
                 ready_at=global_at,
@@ -484,8 +519,11 @@ class Arena:
                 missing=missing,
                 player=runner.target in self.players,
             )
-            queued = []
             if not actions:
+                # A timeout logged during stun is settled once on release.
+                # Re-read cooldowns for the resulting step in this same turn.
+                if previous_pending is not None and runner.pending is None:
+                    continue
                 break
             for event in actions:
                 name = event['event']
@@ -506,11 +544,19 @@ class Arena:
                     if name == 'timeout':
                         self.last_timeout = dict(fields, episode=self.episode)
                     self._log(session, 'series_' + name, **fields)
-            if runner.pending is not None or any(
-                    event['event'] in ('cast', 'counter') for event in actions):
+            # A counter retry can coincide with a step timeout on release.
+            # Let that step run in this turn, even if the counter was sent.
+            if runner.pending is not None or (previous_pending is None and any(
+                    event['event'] in ('cast', 'counter') for event in actions)):
                 break
         if runner.target is None:
             self._finish(session, 'completed')
             return
-        self.result = 'series_wait' if runner.waiting else self.result
+        if was_stunned != runner.stunned:
+            self._log(session, 'stun_wait' if runner.stunned else 'stun_end',
+                      slot=runner.index, effects=sorted(STUN_EFFECTS.intersection(own_effects)))
+        if runner.stunned or runner.waiting:
+            self.result = 'series_wait'
+        elif self.result == 'series_wait':
+            self.result = 'series_sent' if runner.pending or runner.shot else 'waiting'
         self._schedule(session)

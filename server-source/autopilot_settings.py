@@ -7,6 +7,9 @@ meaning on either side of the control connection.
 
 from copy import deepcopy
 
+PATROL_MAX = 300
+COMBAT_PATROL_MAX = 240
+
 
 DEFAULT_AUTOPILOT_SETTINGS = {
     'schema': 1,
@@ -21,9 +24,9 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     # neither a live target nor a collectible chest needs attention.
     'idle_ms': [350, 1200],
     'idle_chance_percent': 5,
-    # Typical patrol spread around the map centre.  It biases idle movement;
-    # it is not a hard boundary for targets or chests.
-    'patrol_radius': [420, 1050],
+    # Idle patrol never changes the reach used for combat and loot.
+    'patrol_radius': [150, PATROL_MAX],
+    'route_radius': 1050,
     # Continue a chest route beyond the pickup point.  This avoids stopping
     # on the edge of the server pickup radius and makes consecutive routes
     # flow into one another instead of producing a rigid stop-start pattern.
@@ -93,6 +96,19 @@ def normalize_autopilot_settings(value=None):
                 raw == [600, 1000]):
             raw = [400, 700]
         result[name] = _range(raw, low, high, name)
+    # Old clients used the upper patrol bound for a separate route calculation.
+    # Preserve that calculation when migrating a saved profile or editing patrol.
+    patrol = result['patrol_radius']
+    legacy_route = (patrol[1] if 'patrol_radius' in value
+                    else DEFAULT_AUTOPILOT_SETTINGS['route_radius'])
+    result['route_radius'] = _integer(value.get('route_radius', legacy_route),
+                                      20, 2400, 'route_radius')
+    if 'patrol_radius' not in value or (patrol == [420, 1050] and 'route_radius' not in value):
+        result['patrol_radius'] = DEFAULT_AUTOPILOT_SETTINGS['patrol_radius'].copy()
+    else:
+        # Older custom bounds above the cap had this same effective range.
+        limit = PATROL_MAX if 'route_radius' in value else COMBAT_PATROL_MAX
+        result['patrol_radius'] = [min(n, limit) for n in patrol]
     idle_chance = value.get(
         'idle_chance_percent',
         DEFAULT_AUTOPILOT_SETTINGS['idle_chance_percent'])
@@ -119,6 +135,14 @@ def ballad_progress(wave, alive, peak, final_wave=9):
 
 def default_autopilot_settings():
     return deepcopy(DEFAULT_AUTOPILOT_SETTINGS)
+
+
+def patrol_distance(settings, rng, *, combat_active=False):
+    """Choose one continuous idle-patrol distance in game units."""
+    low, high = settings['patrol_radius']
+    if combat_active:
+        high = min(high, COMBAT_PATROL_MAX)
+    return rng.uniform(min(low, high), high)
 
 
 def random_value(settings, name, rng):

@@ -3,13 +3,36 @@ import unittest
 
 from autopilot_settings import (DEFAULT_AUTOPILOT_SETTINGS,
                                 default_autopilot_settings,
-                                normalize_autopilot_settings, random_value)
+                                normalize_autopilot_settings, patrol_distance, random_value)
 
 
 class AutopilotSettingsTests(unittest.TestCase):
     def test_missing_fields_migrate_to_documented_defaults(self):
         self.assertEqual(normalize_autopilot_settings({}),
                          DEFAULT_AUTOPILOT_SETTINGS)
+
+    def test_idle_default_varies_without_shrinking_the_route(self):
+        rng = random.Random(39)
+        value = normalize_autopilot_settings({'patrol_radius': [420, 1050]})
+        self.assertEqual(value, default_autopilot_settings())
+        self.assertEqual(value['route_radius'], 1050)
+        distances = [patrol_distance(value, rng) for _ in range(100)]
+        self.assertTrue(all(150 <= d <= 300 for d in distances))
+        self.assertGreater(max(distances), 270)
+        fighting = [patrol_distance(value, rng, combat_active=True) for _ in range(100)]
+        self.assertTrue(all(150 <= d <= 240 for d in fighting))
+        self.assertGreater(len(set(fighting)), 90)
+        self.assertGreater(len(set(distances)), 90)
+        value['patrol_radius'] = [80, 140]
+        self.assertEqual(normalize_autopilot_settings(value), value)
+
+    def test_legacy_patrol_keeps_its_effective_bounds_and_route(self):
+        source = {'patrol_radius': [180, 400]}
+        value = normalize_autopilot_settings(source)
+        self.assertEqual(source['patrol_radius'], [180, 400])
+        self.assertEqual(value['patrol_radius'], [180, 240])
+        self.assertEqual(value['route_radius'], 400)
+        self.assertEqual(normalize_autopilot_settings(value), value)
 
     def test_previous_defaults_migrate_but_custom_values_are_preserved(self):
         migrated = normalize_autopilot_settings({

@@ -26,6 +26,14 @@ def hit(uid, target=7):
     return 1025, struct.pack('>IIBhBiB', uid, target, 0, 0, 2, 95, 0)
 
 
+def effect_on(uid, effect):
+    return 1081, struct.pack('>IIh', uid, effect, 0)
+
+
+def effect_off(uid, effect):
+    return 1082, struct.pack('>IB', uid, effect)
+
+
 def entity(uid, human):
     return 1012, struct.pack('>IHHBiiHhBiibHhhh', uid, 0, 1, 0, 100, 100, 0, 0,
                              int(human), 0, 0, 0, 0, 1, 50, 50)
@@ -278,6 +286,201 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         profile.update(changes)
         return dict(enabled=True, revision=1, kind='item', id=46,
                     players_only=False, series_profile=profile)
+
+    def stun_case(self, **changes):
+        self.addCleanup(self.a.close)
+        self.s.selected = 42
+        self.a.configure(self.series_config(**changes))
+        base = time.monotonic()
+        clock = [base]
+        self.s.command_gateway.monotonic_clock = lambda: clock[0]
+
+        async def batch(ms, *records):
+            clock[0] = base + ms / 1000
+            await self.a.react_locked(self.s, records, clock[0])
+
+        return batch
+
+    async def test_stun_before_enable_gates_unguarded_shield_and_counter(self):
+        self.a.observe([effect_on(7, 7)], self.s, time.monotonic())
+        batch = self.stun_case(counter=True, reserve=True)
+        await batch(0, hit(42), effect_on(42, 1))
+        await batch(10, effect_on(7, 53), effect_off(7, 7))
+        await batch(5000, effect_off(42, 53), hit(88))
+        self.assertTrue(self.a.status()['waiting_stun'])
+        self.assertFalse(self.a.status()['waiting_protection'])
+        self.assertIsNone(self.a.timer)
+        self.assertFalse(self.a.reserved())
+        self.assertEqual(self.a.runner.tries, 0)
+        self.assertFalse(self.out)
+        await batch(5001, effect_off(7, 53))
+        self.assertEqual(self.out, [(1130, struct.pack('>h', 46)), (1023, b'')])
+        self.assertEqual(self.a.runner.target, 42)
+        self.assertFalse(self.a.status()['waiting_stun'])
+
+    async def test_own_stun_and_guarded_target_release_in_either_order(self):
+        rocket = dict(new_arena_profile()['steps'][1], delay_ms=0)
+        for order in ((7, 42), (42, 7)):
+            with self.subTest(order=order):
+                self.out.clear()
+                self.a = self.s.arena = Arena()
+                batch = self.stun_case(steps=[rocket])
+                await batch(0, hit(42), effect_on(42, 1), effect_on(7, 7))
+                self.assertTrue(self.a.status()['waiting_protection'])
+                self.assertTrue(self.a.status()['waiting_stun'])
+                await batch(500, effect_off(order[0], 7 if order[0] == 7 else 1))
+                self.assertFalse(self.out)
+                self.assertIsNone(self.a.timer)
+                await batch(800, effect_off(order[1], 7 if order[1] == 7 else 1))
+                await batch(801, effect_off(7, 7))
+                self.assertEqual(self.out, [(1130, struct.pack('>h', 59))])
+                self.a.close()
+
+    async def test_disabled_target_guard_never_disables_own_stun(self):
+        rocket = dict(new_arena_profile()['steps'][1], delay_ms=0, guard=False)
+        batch = self.stun_case(steps=[rocket])
+        await batch(0, hit(42), effect_on(42, 1), effect_on(7, 53))
+        self.assertFalse(self.out)
+        await batch(1, effect_off(7, 53), effect_on(42, 7), effect_on(7, 1))
+        self.assertEqual(self.out, [(1130, struct.pack('>h', 59))])
+
+    async def test_stun_refusal_before_effect_holds_rocket_and_preserves_retry_limit(self):
+        rocket = dict(new_arena_profile()['steps'][1], delay_ms=0)
+        batch = self.stun_case(steps=[rocket], step_retries=1)
+        refused = (1131, struct.pack('>hB', 59, 15))
+        await batch(0, hit(42))
+        await batch(12, refused)
+        self.assertTrue(self.a.runner.stunned)
+        self.assertIsNotNone(self.a.timer)
+        await batch(14, effect_on(7, 7))
+        await batch(1200, effect_on(42, 6))
+        await batch(1500, effect_off(7, 7))
+        self.assertEqual(self.a.runner.tries, 1)
+        self.assertEqual(len(self.out), 1)
+        await batch(1501, effect_off(42, 6))
+        self.assertEqual(self.out, [(1130, struct.pack('>h', 59))] * 2)
+        await batch(1510, refused)
+        await batch(2000, effect_off(7, 7))
+        self.assertEqual(len(self.out), 2)
+        self.assertIsNone(self.a.runner.target)
+
+    async def test_stun_refusal_alone_has_bounded_wait(self):
+        batch = self.stun_case(step_retries=1)
+        await batch(0, hit(42))
+        await batch(5, (1131, struct.pack('>hB', 46, 15)))
+        await batch(504)
+        self.assertEqual(len(self.out), 1)
+        await batch(506)
+        self.assertEqual(len(self.out), 2)
+
+    async def test_delayed_refusal_after_release_does_not_restore_stun(self):
+        batch = self.stun_case(step_retries=1)
+        await batch(0, hit(42))
+        await batch(1, effect_on(7, 7))
+        await batch(2, effect_off(7, 7))
+        await batch(3, (1131, struct.pack('>hB', 46, 15)))
+        self.assertEqual(len(self.out), 2)
+
+    async def test_counter_refusal_in_same_batch_as_stun_does_not_send_early(self):
+        batch = self.stun_case(counter=True, steps=new_arena_profile()['steps'][:1])
+        await batch(0, hit(42))
+        await batch(10, (1024, bytes([16])), (1024, bytes([16])),
+                    (1133, struct.pack('>hi', 46, 8)), effect_on(7, 7))
+        await batch(2500)
+        self.assertEqual(len(self.out), 2)
+        self.assertIsNone(self.a.runner.shot)
+        self.assertIsNone(self.a.timer)
+        await batch(2501, effect_off(7, 7))
+        self.assertEqual(self.out[2:], [(1023, b'')])
+        self.assertEqual(self.a.runner.shot['attempt'], 2)
+        await batch(2502, hit(7, 42))
+        self.assertIsNone(self.a.runner.target)
+
+    async def test_late_success_after_stunned_timeout_prevents_duplicate(self):
+        batch = self.stun_case(counter=True)
+        await batch(0, hit(42))
+        await batch(10, effect_on(7, 7))
+        await batch(501)
+        self.assertIsNotNone(self.a.last_timeout)
+        self.assertIsNone(self.a.timer)
+        await batch(600, hit(7, 42), (1133, struct.pack('>hi', 46, 8)))
+        await batch(700, effect_off(7, 7))
+        await batch(800)
+        self.assertEqual(len(self.out), 2)
+        await batch(802)
+        self.assertEqual(self.out[2:], [(1130, struct.pack('>h', 59))])
+
+    async def test_order_timeout_during_stun_retries_on_release_only(self):
+        order = dict(new_arena_profile()['steps'][0], kind='order', id=5)
+        batch = self.stun_case(steps=[order], step_retries=1)
+        await batch(0, hit(42))
+        await batch(30, effect_on(7, 7))
+        await batch(501)
+        await batch(800)
+        self.assertIsNone(self.a.timer)
+        self.assertEqual(len(self.out), 1)
+        await batch(900, effect_off(7, 7))
+        self.assertEqual(self.out, [(1579, struct.pack('>i', 5))] * 2)
+
+    async def test_both_timeouts_release_in_same_turn_without_repeated_timeouts(self):
+        events = []
+        self.s.relay = SimpleNamespace(event=lambda name, **fields: events.append(name))
+        batch = self.stun_case(counter=True, step_retries=1)
+        await batch(0, hit(42))
+        await batch(1, effect_on(7, 53))
+        for ms in (501, 1300, 1700):
+            await batch(ms)
+            self.assertIsNone(self.a.timer)
+            self.assertEqual(len(self.out), 2)
+        await batch(1701, effect_off(7, 53))
+        self.assertEqual(events.count('arena_series_timeout'), 1)
+        self.assertEqual(events.count('arena_series_counter_timeout'), 1)
+        self.assertCountEqual(self.out[2:], self.out[:2])
+        self.assertEqual(self.a.runner.tries, 2)
+        self.assertEqual(self.a.runner.shot['attempt'], 2)
+
+    async def test_own_stun_does_not_restart_the_shared_window(self):
+        batch = self.stun_case()
+        await batch(0, hit(42))
+        await batch(25, (1133, struct.pack('>hi', 46, 8)), effect_on(7, 7))
+        await batch(400, effect_off(7, 7))
+        await batch(800)
+        self.assertEqual(len(self.out), 1)
+        self.assertAlmostEqual(self.a.runner.wake_at, self.a.runner.sent + 801)
+        await batch(801.01)
+        self.assertEqual(self.out[1:], [(1130, struct.pack('>h', 59))])
+
+    async def test_refusal_during_stun_defers_next_step_after_retry_limit(self):
+        batch = self.stun_case(step_retries=0)
+        await batch(0, hit(42))
+        await batch(10, (1131, struct.pack('>hB', 46, 0)), effect_on(7, 7))
+        await batch(900)
+        self.assertEqual(len(self.out), 1)
+        self.assertIsNone(self.a.timer)
+        await batch(901, effect_off(7, 7))
+        self.assertEqual(self.out[1:], [(1130, struct.pack('>h', 59))])
+
+    async def test_real_timer_resumes_when_only_refusal_is_observed(self):
+        self.addCleanup(self.a.close)
+        self.a.configure(self.series_config(result_timeout_ms=50, step_retries=1))
+        await self.a.react_locked(self.s, [hit(42)], time.monotonic())
+        await self.a.react_locked(self.s, [(1131, struct.pack('>hB', 46, 15))],
+                                  time.monotonic())
+        self.assertEqual(len(self.out), 1)
+        async def resumed():
+            while len(self.out) < 2:
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(resumed(), 1)
+        self.assertEqual(self.out, [(1130, struct.pack('>h', 46))] * 2)
+
+    async def test_stun_wait_cancelled_on_departure(self):
+        batch = self.stun_case(counter=True)
+        await batch(0, hit(42), effect_on(7, 7))
+        await batch(1, (1107, b''))
+        await batch(2, effect_off(7, 7))
+        self.assertFalse(self.out)
+        self.assertFalse(self.a.status()['waiting_stun'])
+        self.assertIsNone(self.a.timer)
 
     async def test_series_timeline_uses_confirmed_hits(self):
         groups = SimpleNamespace(inventory={46:{'qty':10},59:{'qty':20},82:{'qty':30}},

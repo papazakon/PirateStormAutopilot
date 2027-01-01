@@ -129,6 +129,40 @@ class SeriesTests(unittest.TestCase):
         self.assertEqual(self.runner.current[:2], ("item", 46))
         self.assertEqual(self.advance(500, ready_at=500)[0]["action"], ("item", 46))
 
+    def test_retry_after_stun_waits_only_for_remaining_shared_window(self):
+        self.make(step_retries=1)
+        first = self.advance(0)[0]
+        self.assertEqual(self.runner.resolve(5, first['serial'], 123, 'refused'), 'retry')
+        self.assertEqual(self.advance(5, own_effects={7}, ready_at=801), [])
+        self.assertIsNone(self.runner.wake_at)
+        self.assertEqual(self.advance(700, ready_at=801), [])
+        self.assertEqual(self.runner.wake_at, 801)
+        retry = self.advance(801, ready_at=801)[0]
+        self.assertEqual((retry['attempt'], retry['action']), (2, first['action']))
+
+    def test_repeated_stun_and_changed_enemy_guard_do_not_accumulate_delays(self):
+        profile = new_arena_profile()
+        profile['steps'] = [dict(profile['steps'][1], delay_ms=0)]
+        self.make(profile)
+        for now, own, target in [(0, {7}, {1: None}), (400, {53}, {}),
+                                 (500, set(), {6: 2600}), (800, {7}, {1: None}),
+                                 (1800, set(), {1: None, 6: None}),
+                                 (1900, set(), {6: None})]:
+            self.assertEqual(self.advance(now, own_effects=own, effects=target), [])
+            self.assertEqual(self.runner.tries, 0)
+        self.assertEqual(self.advance(1901, effects={})[0]['at'], 1901)
+
+    def test_target_death_cancels_both_stunned_retries(self):
+        self.make(counter=True)
+        first, shot = self.advance(0)
+        self.runner.resolve_counter(1, shot['serial'], 123, 'refused', defer_retry=True)
+        self.runner.resolve(1, first['serial'], 123, 'refused')
+        self.assertEqual(self.advance(1, own_effects={53}), [])
+        self.assertEqual(self.advance(2, own_effects={53}, available=False), [])
+        self.assertIsNone(self.runner.wake_at)
+        self.assertEqual(self.advance(3), [])
+        self.assertIsNone(self.runner.counter_retry)
+
     def test_missing_and_personal_cooldown_skip_any_step(self):
         self.make()
         event = self.advance(0, missing=True)[0]

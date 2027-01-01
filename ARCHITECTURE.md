@@ -6,13 +6,20 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.38` is `2027.01.01.37`.
+The release baseline for `2027.01.01.39` is `2027.01.01.38`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
 
+- ArenaSeries gates casts and counters on own stun, independently of target
+  protection. A confirmed stun waits for removal. A stun refusal alone waits
+  at most one configured result timeout for the effect notification.
+  Action deadlines continue to use original send times.
+- Snowy patrol defaults to 150 to 300 units, capped at 240 in combat. The previous implicit
+  route limit is retained separately in `route_radius` so idle range edits
+  cannot shrink the combat or loot area. `ballad_tactics.py` is required on VPS.
 - canvas views, host bindings/status, persistence, control HTTP, relay state,
   control routing and game-session lifecycle have separate modules;
 - settings edits remain pending until their actual Future completes;
@@ -68,7 +75,8 @@ presented as completed implementation.
   snapshots. `fast_ui.py` owns the canvas, focus, input and navigation.
 - `ui_layout.py` owns pixel geometry. `ui_widgets.py` owns common controls.
   `ui_shell.py` draws the frame, primary settings and journal.
-  `ui_group_views.py`, `ui_arena_views.py` and `ui_feature_views.py` draw pages.
+  `ui_group_views.py`, `ui_arena_views.py`, `ui_snowy_views.py` and
+  `ui_feature_views.py` draw pages.
   `ui_modules.py` records their import order for the compatibility host.
 - `ui_preferences.py` captures the fields owned by the UI. `settings_sync.py`
   coalesces edits and keeps each feature pending until its asynchronous
@@ -106,6 +114,9 @@ concatenation to access another feature's private state.
 - `map_state.py` - passive parser and state updater for map and Snowy Ballad
   wave records. It never issues commands.
 - `server_autopilot.py` - pure authoritative Snowy world model and planner.
+- `ballad_tactics.py` - required planner dependency for stationary opponents,
+  pickup detours and shoreline coverage. Deploy together with the planner.
+  Keep estimates separate from confirmed chest and NPC state.
   It owns target selection, range approach, central combat routing, full-map
   loot, patrol, route confirmation and attempt generation. It has no sockets,
   HTTP or UI imports.

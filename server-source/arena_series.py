@@ -5,6 +5,8 @@ from math import isfinite
 MIN_GAP_MS = 801
 DEFAULT_RESULT_TIMEOUT_MS = 500
 PROTECTION_EFFECTS = frozenset((1, 6))
+# EffectsProxy.EFFECT_STUN and MINE_FROSTWOLF_STUN on our own ship.
+STUN_EFFECTS = frozenset((7, 53))
 
 
 def _step(kind, ident, delay_ms, guard=False, radius=None, opening="wait"):
@@ -141,6 +143,10 @@ class ArenaSeries:
         self.accepted = False
         self.bypass_global_once = False
         self.shot = None
+        self.counter_retry = None
+        self.stunned = False
+        self.stun_until = None
+        self._timed_out = set()
 
     def begin(self, now, attacker):
         if self.target is not None or not attacker:
@@ -154,7 +160,7 @@ class ArenaSeries:
         return self.rows[self.index] if self.target is not None and self.index < len(self.rows) else None
 
     def reserved(self, now):
-        if not self.profile["reserve"] or self.deadline is None:
+        if self.stunned or not self.profile["reserve"] or self.deadline is None:
             return False
         if self.waiting and self.until is None:
             return False
@@ -176,7 +182,7 @@ class ArenaSeries:
         self.tries = 0
         if self.index >= len(self.rows):
             self.deadline = None
-            if self.shot is None:
+            if self.shot is None and self.counter_retry is None:
                 self.stop()
         else:
             self.deadline = due
@@ -208,13 +214,19 @@ class ArenaSeries:
         self._next(now)
         return actions
 
-    def resolve_counter(self, now, serial, target, result):
+    def resolve_counter(self, now, serial, target, result, *, defer_retry=False):
         shot = self.shot
         if not shot or serial != shot["serial"] or target != self.target:
             return []
-        if result == "refused" and shot["attempt"] <= self.profile["step_retries"]:
-            return [self._counter(now, shot["ammo"], shot["attempt"] + 1)]
+        self._timed_out.discard(serial)
         self.shot = None
+        if result == "refused" and shot["attempt"] <= self.profile["step_retries"]:
+            retry = (shot["ammo"], shot["attempt"] + 1)
+            if defer_retry or self.stunned:
+                # No serial or timeout until the whole batch has been observed.
+                self.counter_retry = retry
+                return []
+            return [self._counter(now, *retry)]
         if self.deadline is None:
             self.stop()
         return []
@@ -246,6 +258,7 @@ class ArenaSeries:
             self.accepted = True
             return "pending"
         sent = self.sent
+        self._timed_out.discard(serial)
         self.pending = None
         self.accepted = False
         if result in ("refused", "timeout"):
@@ -264,56 +277,77 @@ class ArenaSeries:
         return "advanced" if self.target is not None else "done"
 
     def advance(self, now, *, distance=None, effects=None, ammo=None, available=True,
-                ready_at=0, personal_ready_at=0, missing=False, player=True):
+                ready_at=0, personal_ready_at=0, missing=False, player=True,
+                own_effects=(), stun_hint_until=0):
         actions = []
-        if not available:
+        if not available or self.target is None:
             self.stop()
             return actions
+        # A confirmed stun is event-driven. Only a refusal without a matching
+        # effect has a bounded grace period for the out-of-order notification.
+        confirmed = not STUN_EFFECTS.isdisjoint(own_effects)
+        self.stun_until = stun_hint_until if not confirmed and stun_hint_until > now else None
+        self.stunned = confirmed or self.stun_until is not None
+        if self.counter_retry and not self.stunned:
+            retry, self.counter_retry = self.counter_retry, None
+            actions.append(self._counter(now, *retry))
         if self.shot and now >= self.shot["at"] + self.profile["result_timeout_ms"]:
             shot = self.shot.copy()
-            actions.append({"event": "counter_timeout", "at": now,
-                            "target": shot["target"], "attempt": shot["attempt"],
-                            "elapsed_ms": now - shot["at"]})
-            actions.extend(self.resolve_counter(now, shot["serial"], shot["target"], "refused"))
+            if shot["serial"] not in self._timed_out:
+                self._timed_out.add(shot["serial"])
+                actions.append({"event": "counter_timeout", "at": now,
+                                "target": shot["target"], "attempt": shot["attempt"],
+                                "elapsed_ms": now - shot["at"]})
+            if not self.stunned:
+                actions.extend(self.resolve_counter(now, shot["serial"], shot["target"], "refused"))
         if self.target is None or self.deadline is None:
             return actions
         if self.pending is not None:
             if now < self.deadline:
                 return actions
             serial, target, sent, slot, attempt = self.pending, self.target, self.sent, self.index, self.tries
-            actions.append({"event": "timeout", "at": now, "slot": slot,
-                            "action": self.current[:2], "serial": serial,
-                            "target": target, "attempt": attempt, "sent_at": sent,
-                            "elapsed_ms": now - sent,
-                            "timeout_ms": self.profile["result_timeout_ms"]})
-            self.resolve(now, serial, target, "timeout")
+            # Retain correlation during stun. A late hit can still settle this
+            # attempt before it becomes legal to send a retry.
+            if serial not in self._timed_out:
+                self._timed_out.add(serial)
+                actions.append({"event": "timeout", "at": now, "slot": slot,
+                                "action": self.current[:2], "serial": serial,
+                                "target": target, "attempt": attempt, "sent_at": sent,
+                                "elapsed_ms": now - sent,
+                                "timeout_ms": self.profile["result_timeout_ms"]})
+            if not self.stunned:
+                self.resolve(now, serial, target, "timeout")
             return actions
         if now < self.deadline:
             return actions
 
         kind, ident, _delay, guard, radius, opening = self.current
-        if missing or personal_ready_at > now + .001:
-            return self.skip_current(now, "missing" if missing else "personal_cooldown")
         active = [] if effects is not None else [None]
         if guard and effects is not None:
-            active = [effects[e] for e in PROTECTION_EFFECTS if e in effects]
-        if guard and active:
-            self.waiting = True
-            known = [v for v in active if type(v) in (int, float) and isfinite(v)]
-            self.until = max(known) if known and len(known) == len(active) else None
-            if self.until is not None:
-                self.deadline = max(self.deadline, self.until, ready_at)
+            for effect in PROTECTION_EFFECTS.intersection(effects):
+                end = effects[effect]
+                if type(end) not in (int, float) or not isfinite(end):
+                    active.append(None)
+                elif end > now:
+                    active.append(end)
+        self.waiting = bool(guard and active)
+        self.until = max(active) if self.waiting and None not in active else None
+        if self.stunned:
             return actions
-        self.waiting = False
-        self.until = None
+        if missing or personal_ready_at > now + .001:
+            return actions + self.skip_current(now, "missing" if missing else "personal_cooldown")
+        if self.waiting:
+            return actions
         if ready_at > now + .001 and not self.bypass_global_once:
-            if self.index == 0 and opening == "skip":
-                return self.skip_current(now, "global_cooldown")
+            # Opening policy only decides whether to start the first action.
+            # A refusal does not turn its retry into a new opening decision.
+            if self.index == 0 and self.tries == 0 and opening == "skip":
+                return actions + self.skip_current(now, "global_cooldown")
             self.deadline = max(self.deadline, ready_at)
             return actions
         if radius is not None and (not player or type(distance) not in (int, float)
                                    or not isfinite(distance) or not 0 <= distance <= radius):
-            return self.skip_current(now, "radius" if player else "npc")
+            return actions + self.skip_current(now, "radius" if player else "npc")
 
         self.serial += 1
         self.bypass_global_once = False
@@ -329,9 +363,17 @@ class ArenaSeries:
 
     @property
     def wake_at(self):
-        step = None if self.waiting and self.until is None else self.deadline
-        shot = (self.shot["at"] + self.profile["result_timeout_ms"]
-                if self.shot is not None else None)
-        if step is None:
-            return shot
-        return min(step, shot) if shot is not None else step
+        deadlines = []
+        if self.stun_until is not None:
+            deadlines.append(self.stun_until)
+        if self.shot and self.shot["serial"] not in self._timed_out:
+            deadlines.append(self.shot["at"] + self.profile["result_timeout_ms"])
+        if self.pending is not None:
+            if self.pending not in self._timed_out:
+                deadlines.append(self.deadline)
+        elif not self.stunned and self.deadline is not None:
+            if not self.waiting:
+                deadlines.append(self.deadline)
+            elif self.until is not None:
+                deadlines.append(max(self.deadline, self.until))
+        return min(deadlines, default=None)

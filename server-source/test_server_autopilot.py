@@ -536,7 +536,7 @@ class PlannerTests(unittest.TestCase):
         self.assertLess(early, end_of_wave)
         self.assertLess(early, late)
 
-    def test_final_wave_prioritizes_high_hp_and_approaches_it(self):
+    def test_final_wave_takes_a_ready_shot_before_chasing_more_hp(self):
         world = self.world()
         world.wave = 9
         world.npcs.clear()
@@ -545,12 +545,109 @@ class PlannerTests(unittest.TestCase):
         world.npcs[8] = npc_type(8, 5000, 5000, 3600, 2400, False, 0.0)
         planner = AutopilotPlanner(settings(), random.Random(13))
         commands = planner.decide(world, 0.0)
+        self.assertEqual([cmd.target for cmd in commands if cmd.kind == 'attack'], [7])
+        self.assertFalse(any(cmd.reason == 'attack_range' for cmd in commands))
+
+    def test_final_wave_keeps_high_hp_preference_if_both_unreachable(self):
+        world = self.world()
+        world.wave = 9
+        world.npcs[7].x = 3300
+        world.apply(1012, object_body(8, hp=5000, maximum=5000, x=3600), 0)
+        planner = AutopilotPlanner(settings(), random.Random(13))
+        commands = planner.decide(world, 0.0)
         approach = next(row for row in commands
                         if row.kind == 'move' and row.reason == 'attack_range')
         self.assertEqual(approach.target, 8)
         goal = struct.unpack('>hh', approach.messages[0][1])
         self.assertLess(math.dist(goal, (3600, 2400)), 900)
         self.assertGreater(math.dist(goal, (3600, 2400)), 600)
+
+    def test_early_ships_do_not_interrupt_pickup_and_last_three_prompt_approach(self):
+        world = self.world()
+        world.position_value = (3350, 2400)
+        world.chests[100] = (2900, 2400, 0)
+        for uid in range(7, 11):
+            world.apply(1012, object_body(uid, x=2350, y=2400+uid*10), 0)
+        planner = AutopilotPlanner(settings(), random.Random(12))
+        first, = planner.decide(world, 0)
+        self.assertEqual(first.reason,'chest')
+        confirm_move(world, first, .04)
+        planner.decide(world, .04)
+        world.chests.clear()
+        world.npcs.pop(7)
+        second, = planner.decide(world, .25)
+        self.assertEqual(second.reason,'attack_range')
+
+    def test_stalled_enemy_watch_resets_after_motion_disappearance_or_wave(self):
+        world = self.world()
+        for uid in range(7, 11):
+            world.apply(1012, object_body(uid,x=3430,y=2250+100*(uid-7)),0)
+        planner = AutopilotPlanner(settings(),random.Random(1))
+        planner.decide(world,0)
+        self.assertFalse(planner.watch.update(world.npcs,8.99))
+        world.npcs[7].x -= 50
+        world.npcs.pop(8)
+        self.assertEqual(planner.watch.update(world.npcs,9.1),{9,10})
+        world.apply(1012, object_body(8,x=3430,y=2350),9.2)
+        self.assertEqual(planner.watch.update(world.npcs,9.2),{9,10})
+        world.wave += 1
+        planner.decide(world,10)
+        self.assertFalse(planner.watch.update(world.npcs,10))
+
+    def test_intercept_allows_inbound_pickup_but_rejects_outbound_detour(self):
+        from ballad_tactics import pickup_before_intercept
+        world = self.world()
+        n = world.npcs[7]
+        n.move = ([(3600,2400),(3000,2400)],0,1500)
+        args = ((2400,2400),(2750,2700),n,0,720,550,1,381)
+        self.assertTrue(pickup_before_intercept(*args))
+        n.move = ([(3600,2400),(4100,2400)],0,1500)
+        self.assertFalse(pickup_before_intercept(*args))
+
+    def test_discovery_only_breaks_ties_for_real_pickups_and_resets(self):
+        from ballad_tactics import EdgeCoverage
+        coverage = EdgeCoverage()
+        size = (4800,4800)
+        coverage.observe(size, (2400,2400), 0)
+        edge = coverage.points[0]
+        self.assertGreater(coverage.discovery(edge, 0), 0)
+        coverage.observe(size, edge, 1)
+        self.assertEqual(coverage.discovery(edge, 1), 0)
+        self.assertGreater(coverage.discovery(edge, 61), 0)
+        world = self.world()
+        world.npcs.clear()
+        world.wave = 9
+        planner = AutopilotPlanner(settings(), random.Random(12))
+        move, = planner.decide(world, 0)
+        self.assertEqual(move.reason, 'patrol')
+        self.assertFalse(world.chests)
+        planner.coverage.observe(size, edge, 1)
+        planner.reset()
+        self.assertFalse(planner.coverage.observed)
+
+    def test_two_similar_visible_groups_prefer_fresh_side_on_late_wave(self):
+        world = self.world()
+        world.wave = 9
+        world.npcs.clear()
+        world.chests = {10:(2150,1020,0.),11:(2650,3780,0.)}
+        planner = AutopilotPlanner(settings(), random.Random(10))
+        planner.reset()
+        planner.generation = world.generation
+        planner.coverage.observe(world.map_size,(2100,700),10)
+        choice, = planner.decide(world,11)
+        self.assertEqual((choice.reason,choice.target), ('chest',11))
+
+    def test_four_stationary_targets_trigger_recovery_while_patrol_is_active(self):
+        world = self.world()
+        for uid in range(7,11):
+            world.apply(1012, object_body(uid,x=3430,y=2250+100*(uid-7)),0)
+        planner = AutopilotPlanner(settings(),random.Random(1))
+        first, = planner.decide(world,0)
+        self.assertEqual(first.reason,'patrol')
+        confirm_move(world, first, .05)
+        planner.decide(world, .05)
+        move, = planner.decide(world, 9.1)
+        self.assertEqual(move.reason,'attack_range')
 
     def test_distant_npc_is_approached_on_an_ordinary_wave(self):
         world = self.world()

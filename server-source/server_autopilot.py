@@ -14,9 +14,13 @@ from collections import deque
 from dataclasses import dataclass
 
 if __package__:
-    from .autopilot_settings import ballad_progress, normalize_autopilot_settings
+    from .autopilot_settings import (PATROL_MAX, ballad_progress,
+                                     normalize_autopilot_settings, patrol_distance)
+    from .ballad_tactics import ApproachWatch, EdgeCoverage, pickup_before_intercept
 else:
-    from autopilot_settings import ballad_progress, normalize_autopilot_settings
+    from autopilot_settings import (PATROL_MAX, ballad_progress,
+                                    normalize_autopilot_settings, patrol_distance)
+    from ballad_tactics import ApproachWatch, EdgeCoverage, pickup_before_intercept
 
 
 LOOT_GRAPHICS = frozenset((1, 4, 5, 6, 11, 12, 13, 14, 15, 30))
@@ -37,7 +41,7 @@ STEER_PERIOD = .495
 CENTRAL_RADIUS_FRACTION = 0.22
 FAST_CENTER_INNER_RADIUS = 380.0
 FAST_CENTER_OUTER_RADIUS = 620.0
-FAST_CENTER_PATROL_RADIUS = 240.0
+FAST_CENTER_PATROL_RADIUS = PATROL_MAX
 
 
 def validate_autopilot_config(source=None):
@@ -180,6 +184,7 @@ class AutopilotWorld:
         self.move_confirmation_seq = 0
         self.last_move_confirmation = None
         self.move_phase_samples = deque(maxlen=80)
+        self.travel_speed = 381.
         self.npcs = {}
         self.chests = {}
         self.unseen_loot = {}
@@ -197,6 +202,7 @@ class AutopilotWorld:
         self.move_confirmation_seq = 0
         self.last_move_confirmation = None
         self.move_phase_samples.clear()
+        self.travel_speed = 381.
         self.npcs.clear()
         self.chests.clear()
         self.unseen_loot.clear()
@@ -254,6 +260,10 @@ class AutopilotWorld:
             if uid == self.owner_uid:
                 self.position_value = tuple(points[0])
                 self.move = points, now, duration
+                if duration >= 250:
+                    speed = sum(math.dist(a, b) for a, b in zip(points, points[1:])) * 1000 / duration
+                    if speed > 0:
+                        self.travel_speed = speed
                 self.move_phase_samples.append(now % MOVE_PHASE_SECONDS)
                 self.move_confirmation_seq += 1
                 self.last_move_confirmation = {
@@ -336,6 +346,8 @@ class AutopilotPlanner:
         self.target = None
         self.target_ready = {}
         self.in_range_since = {}
+        self.watch = ApproachWatch()
+        self.coverage = EdgeCoverage()
         self.switch_ready_at = 0.0
         self.attack_retry_at = 0.0
         self.attack_range = BONUS_ATTACK_RANGE
@@ -405,6 +417,8 @@ class AutopilotPlanner:
         self.map_ready_at = 0.0
         self.target = None
         self.in_range_since.clear()
+        self.watch.reset()
+        self.coverage = EdgeCoverage()
         self.target_ready.clear()
         self.switch_ready_at = 0.0
         self.attack_retry_at = 0.0
@@ -450,7 +464,7 @@ class AutopilotPlanner:
 
     def _central_radius(self, size):
         """Keep normal Snowy Ballad movement in the productive centre."""
-        configured = self.settings['patrol_radius'][1]
+        configured = self.settings['route_radius']
         return min(configured, min(size) * CENTRAL_RADIUS_FRACTION)
 
     def _working_radius(self, world, alive_count):
@@ -689,7 +703,7 @@ class AutopilotPlanner:
         return clusters
 
     def _select_chest_cluster(self, pos, rows, center,
-                              center_weight=.72):
+                              center_weight=.72, exploration=None):
         """Select a productive cluster, not merely the nearest old chest.
 
         Cluster size reduces route cost because one straight pass can collect
@@ -711,6 +725,8 @@ class AutopilotPlanner:
             cost = (nearest + 115) / (1 + .68 * (yield_units - 1))
             cost += center_weight * center_distance * (
                 .65 + center_distance / max(1, min(center)))
+            if exploration:
+                cost *= 1 - .30 * max(exploration[row[1]] for row in cluster)
             cost *= self.rng.uniform(.97, 1.03)
             if self.loot_heading is not None and nearest > 120:
                 target = min(cluster, key=lambda row: math.dist(pos, row[2]))[2]
@@ -1021,21 +1037,28 @@ class AutopilotPlanner:
             # Keep some return cost even on late waves. The score allows
             # more detours once the current wave is almost finished.
             weight = self._center_loot_weight(world, alive_count)
+            maturity, cleared = ballad_progress(
+                world.wave, alive_count, self.wave_peak_alive, BONUS_FINAL_WAVE)
+            curiosity = maturity ** 3 * (.72 + .28 * cleared)
+            exploration = {}
             # A long connected chain can span the entire viewport. Evaluate
             # the actual first pickup, with only local neighbours as a bonus.
             useful = []
             for _, uid, point in rows:
                 neighbours = sum(other != uid and math.dist(q, point) <= CHEST_CLUSTER_LINK
                                  for _, other, q in rows)
-                if self._fast_chest_margin(world, pos, point, neighbours, alive_count) < 0:
+                bonus = curiosity * self.coverage.discovery(point, now)
+                margin = self._fast_chest_margin(world, pos, point, neighbours, alive_count)
+                if margin + bonus * 400 < 0:
                     continue
+                exploration[uid] = bonus
                 # The cluster already pays for the return. Within it, prefer
                 # a nearby pickup, especially if other disks lie on the way.
                 cost = math.dist(pos, point) + .28 * weight * math.dist(center, point)
                 useful.append((cost, uid, point))
             if useful:
                 selected = self._select_chest_cluster(
-                    pos, useful, center, center_weight=weight)
+                    pos, useful, center, center_weight=weight, exploration=exploration)
                 if len(selected) > 1:
                     def leg_cost(row):
                         cost, _, point = row
@@ -1076,9 +1099,7 @@ class AutopilotPlanner:
                 self.patrol_goal = None
                 return None
             angle = self.rng.uniform(0, math.tau)
-            low, high = self.settings['patrol_radius']
-            bounded_high = min(high, FAST_CENTER_PATROL_RADIUS)
-            radius = self.rng.uniform(min(low, bounded_high), bounded_high)
+            radius = patrol_distance(self.settings, self.rng, combat_active=combat_active)
             self.patrol_goal = self._clamp(
                 (center[0] + math.cos(angle) * radius,
                  center[1] + math.sin(angle) * radius), size)
@@ -1271,6 +1292,7 @@ class AutopilotPlanner:
 
         center = (world.map_size[0] / 2, world.map_size[1] / 2)
         alive = {uid: npc for uid, npc in world.npcs.items() if npc.hp > 0}
+        self.coverage.observe(world.map_size, pos, now)
         combat_active = bool(alive)
         if combat_active != self.combat_active:
             self.combat_active = combat_active
@@ -1298,6 +1320,7 @@ class AutopilotPlanner:
                 self.switch_ready_at = now + self._seconds(
                     'target_switch_ms')
         if world.wave != self.wave_number:
+            self.watch.reset()
             self.in_range_since.clear()
             self.target_ready.clear()
             # A previously useful outward leg cannot own the new wave.
@@ -1311,6 +1334,7 @@ class AutopilotPlanner:
         maturity, cleared = ballad_progress(
             world.wave, len(alive), self.wave_peak_alive, BONUS_FINAL_WAVE)
         finish_now = 0 < len(alive) <= 3
+        stalled = self.watch.update(alive, now)
         # A partial spawn can look like the tail of a wave. Limit only the
         # initial chase away from the centre, never shots or inward travel.
         forming = (finish_now and
@@ -1334,16 +1358,14 @@ class AutopilotPlanner:
                 # Let early inbound ships bring their drops to the sweep.
                 # Never hold an already engaged target or a stationary NPC.
                 continue
-            if (finish_now or
-                    math.dist(pos, npc_position) <= self.attack_range or
-                    math.dist(center, npc_position) <= working_radius):
+            if finish_now or in_range or uid in stalled:
                 eligible[uid] = npc
         rows = []
         for uid, npc in eligible.items():
             npc_position = npc.position(now)
             distance = math.dist(pos, npc_position)
             center_distance = math.dist(center, npc_position)
-            priority = center_distance * 1.35 + distance * .35
+            priority = distance if finish_now else center_distance * 1.35 + distance * .35
             if distance > self.attack_range:
                 priority += 2 * math.hypot(*world.map_size)
             rows.append((priority, distance, uid, npc))
@@ -1366,9 +1388,10 @@ class AutopilotPlanner:
         if rows:
             locked = next((row for row in rows if row[2] == self.target and
                            row[1] <= self.attack_range), None)
-            _priority, distance, uid, npc = (locked or
-                (max(rows, key=lambda row: row[3].hp)
-                 if final_wave and len(rows) == 2 else rows[0]))
+            # Never give up a ready shot just to close on a tougher ship.
+            prefer_hp = final_wave and len(rows) == 2 and rows[0][1] > self.attack_range
+            selected = max(rows, key=lambda row: row[3].hp) if prefer_hp else rows[0]
+            _priority, distance, uid, npc = locked or selected
             ready = self.target_ready.get(uid)
             if ready is None:
                 ready = npc.first_seen + self._seconds(
@@ -1479,7 +1502,10 @@ class AutopilotPlanner:
                 budget = (100 + min(650, direct * .30) +
                           (1 - cleared) * (200 + 480 * maturity) *
                           math.log1p(max(0, density - 1)))
-                if extra <= budget:
+                take_pickup = (pickup_before_intercept(
+                    pos, pickup, npc, turn_at, self.attack_range, direct, density,
+                    world.travel_speed) if finish_now else extra <= budget)
+                if take_pickup:
                     movement = loot_movement
         if movement is None:
             return tuple(commands)
