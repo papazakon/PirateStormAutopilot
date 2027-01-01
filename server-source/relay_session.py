@@ -251,6 +251,7 @@ class GameSession(FinisherMixin):
         # old identity while workers drain, including on a same-UID reconnect.
         async with self.finisher_lock, self.upstream_lock:
             previous, self.uid = self.uid, None
+            self.autopilot_override = None
             await self._retire_runtime()
             if self.closed:
                 yield
@@ -358,7 +359,7 @@ class GameSession(FinisherMixin):
         uid = self.uid
         if self.closed or runtime is None or runtime.closed:
             return
-        profile = self.relay.profile_for(uid)
+        profile = self.relay.runtime_profile(self, self.relay.profile_for(uid))
         if not getattr(runtime, 'configured', False) and profile.get('armed'):
             # A process-local profile can outlive a disconnected controller.
             # Apply the same persistence rules as the on-disk profile. Live

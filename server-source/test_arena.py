@@ -551,7 +551,9 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((1130,struct.pack('>h',46)),self.out)
         await self.a.react_locked(self.s,[],t+.099)
         self.assertFalse(self.out)
-        await self.a.react_locked(self.s,[],t+.101)
+        # Derive the exact boundary from the recorded send. At some system
+        # uptimes t + .101 is one float step earlier than (t - .7) + .801.
+        await self.a.react_locked(self.s,[],groups.item_accepted_mono + .801)
         self.assertIn((1130,struct.pack('>h',59)),self.out)
 
     async def test_series_missing_opening_adds_no_new_gate(self):
@@ -577,7 +579,7 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.out)
         await self.a.react_locked(self.s,[],t+.399)
         self.assertFalse(self.out)
-        await self.a.react_locked(self.s,[],t+.401)
+        await self.a.react_locked(self.s,[],groups.item_accepted_mono + .801)
         self.assertIn((1130,struct.pack('>h',59)),self.out)
 
     async def test_series_refusal_retries_same_step_immediately(self):

@@ -164,7 +164,19 @@ class RelayState:
         self.event('upstream_reconnect_restored')
 
     @staticmethod
+    def runtime_profile(session, profile):
+        """Keep timings as preferences. An enable belongs to one live connection."""
+        override = vars(session).get('autopilot_override')
+        if override is not None and override[0] == session.uid:
+            _, revision, settings = override
+        else:
+            revision = 0
+            settings = dict(profile.get('autopilot', {}), enabled=False)
+        return dict(profile, autopilot=settings, autopilot_revision=revision)
+
+    @staticmethod
     def _automation_status(session, profile):
+        profile = RelayState.runtime_profile(session, profile)
         runtime = (session.automation.status() if session.automation is not None
                    else {'armed': sorted(profile.get('armed', set())),
                          'busy': False, 'busy_name': '', 'history': [],

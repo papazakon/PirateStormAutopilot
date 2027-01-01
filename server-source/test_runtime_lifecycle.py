@@ -82,6 +82,17 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args for call in runtime.set_group_state.call_args_list],
                          [(0, True), (2, True)])
 
+    async def test_same_account_new_runtime_starts_idle_even_with_legacy_enabled(self):
+        profile=self.relay.profile_for(1)
+        profile.update(autopilot={'enabled':True}, autopilot_revision=123)
+        self.session.autopilot_override=(1,123,{'enabled':True})
+        await self.handover(1)
+        runtime=self.runtime()
+        await self.session._configure_automation()
+        self.assertFalse(runtime.status()['autopilot_enabled'])
+        self.assertFalse(runtime.status()['autopilot_active'])
+        self.assertEqual(self.relay._automation_status(self.session,profile)['autopilot_revision'],0)
+
     async def test_old_runtime_unavailable_during_delayed_drain(self):
         old = self.runtime()
         self.session.group_switch_floor = 41

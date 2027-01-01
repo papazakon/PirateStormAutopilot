@@ -285,7 +285,7 @@ class RelayControl:
                     automation = session.automation
                     try:
                         if automation is not None:
-                            await automation.configure(candidate)
+                            await automation.configure(self.runtime_profile(session, candidate))
                         owners = tuple(s for s in self.active_sessions()
                                        if s.uid == uid)
                         if owners != (session,) or session.automation is not automation:
@@ -298,7 +298,7 @@ class RelayControl:
                         self.install_profile(uid, previous)
                         if automation is not None and not session.closed:
                             try:
-                                await automation.configure(previous)
+                                await automation.configure(self.runtime_profile(session, previous))
                             except Exception:
                                 LOG.exception('group configuration rollback failed')
                         raise
@@ -416,8 +416,8 @@ class RelayControl:
             settings = validate_autopilot_config(data['settings'])
             async with self.profile_lock(uid):
                 session = self.find_uid(uid)
-                profile = self.profile_for(uid)
-                if data.get('session') not in (None, session.id):
+                profile = self.runtime_profile(session, self.profile_for(uid))
+                if data.get('session') != session.id:
                     return 409, {
                         'error': 'game session changed',
                         'session': session.id,
@@ -437,18 +437,18 @@ class RelayControl:
                     return 200, reply
                 candidate = self.profile_snapshot(uid)
                 candidate['autopilot_revision'] = revision
-                candidate['autopilot'] = settings
+                candidate['autopilot'] = dict(settings, enabled=False)
                 previous = profile
-                self.install_profile(uid, candidate)
                 try:
                     if session.automation is not None:
                         session.automation.set_autopilot(settings)
                 except Exception:
-                    self.install_profile(uid, previous)
                     if session.automation is not None and not session.closed:
                         session.automation.set_autopilot(
                             previous.get('autopilot', {}))
                     raise
+                session.autopilot_override = (uid, revision, settings)
+                self.install_profile(uid, candidate)
                 self._save_state()
                 self._require_state_saved(uid)
                 return 200, {

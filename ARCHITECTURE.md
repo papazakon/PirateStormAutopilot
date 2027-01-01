@@ -6,12 +6,24 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.45` is `2027.01.01.44`.
+The release baseline for `2027.01.01.46` is `2027.01.01.45`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Autopilot activation and its revision belong to one game connection.
+  `RelayState.runtime_profile` overlays that connection's explicit choice
+  for initial configuration, group edits, rollback and status. Persist timing
+  preferences only. Ignore legacy saved activation. A new desktop binding
+  sends its complete local snapshot even when disabled. Check the launched
+  game's local connection before adopting a replacement VPS session.
+- Autopilot shortcuts use `BindSystem` and the existing start/stop
+  methods. `ConfirmedIndicators` distinguishes a pending request, a matching
+  VPS confirmation and local mode. The shortcut is a desktop preference.
+  A hold must only release its own activation. Always mode is switch-only.
+  Changing this preference must never start automation on another device.
 
 - The frozen Windows client uses one asynchronous Raw Input receiver in
   `desktop_mouse.py` for keyboard shortcuts and all five mouse buttons.

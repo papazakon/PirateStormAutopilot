@@ -50,6 +50,8 @@ def _decode_profile(saved, canonical_groups, validate_timings):
     if type(autopilot_revision) is not int or autopilot_revision < 0:
         raise ValueError('invalid autopilot revision')
     autopilot = validate_autopilot_config(saved.get('autopilot', {}))
+    # Legacy profiles can contain an active switch from another computer.
+    autopilot['enabled'] = False
     for key in ('repair_enabled', 'repair_distance', 'repair_one_shot'):
         flag = saved.get(key, False)
         if type(flag) is not bool and not (type(flag) is int and flag in (0, 1)):
@@ -98,7 +100,8 @@ def _encode_profile(profile, saved, previous_groups):
                 repair_delay_ms=profile['repair_delay_ms'], repair_revision=profile['repair_revision'],
                 repair_one_shot=profile['repair_one_shot'],
                 autopilot_revision=profile.get('autopilot_revision', 0),
-                autopilot=validate_autopilot_config(profile.get('autopilot', {})))
+                autopilot=dict(validate_autopilot_config(profile.get('autopilot', {})),
+                               enabled=False))
 
 
 class ProfileStore:

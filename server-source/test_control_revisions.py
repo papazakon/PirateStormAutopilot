@@ -158,8 +158,9 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stale['stale'])
         self.restart()
         status = (await self.status())['automation']
-        self.assertEqual(status['autopilot_revision'], 4)
-        self.assertTrue(status['autopilot']['enabled'])
+        self.assertEqual(status['autopilot_revision'], 0)
+        self.assertFalse(status['autopilot']['enabled'])
+        self.assertEqual(status['autopilot']['target_switch_ms'], [0, 0])
 
     async def test_user_timings_and_chance_survive_live_update_and_restart(self):
         config = dict(enabled=True, mode='bonus_fast', target_acquire_ms=[600, 1000],
@@ -171,7 +172,34 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         restored = (await self.status())['automation']['autopilot']
         for key, value in config.items():
             self.assertEqual(applied[key], value)
-            self.assertEqual(restored[key], value)
+            self.assertEqual(restored[key], False if key == 'enabled' else value)
+
+    async def test_new_computer_never_inherits_autopilot_or_revision(self):
+        path = '/v1/autopilot/config'
+        await self.post(path, revision=999, settings=dict(enabled=True, idle_chance_percent=7))
+        await self.groups('A', revision=1)
+        self.assertTrue(self.session.automation.configure.await_args.args[0]['autopilot']['enabled'])
+        self.session.closed = True
+        b = self.session = GameSession(self.relay, 'other', None, None)
+        b.uid = 42
+        b.automation = SimpleNamespace(configure=AsyncMock(),set_autopilot=Mock(),
+                                      status=lambda:{},closed=False)
+        self.relay.sessions[b.id] = b
+        await b._configure_automation()
+        self.assertFalse(b.automation.configure.await_args.args[0]['autopilot']['enabled'])
+        self.assertFalse((await self.status())['automation']['autopilot_enabled'])
+        result = await self.post(path, revision=1, settings=dict(enabled=False,idle_chance_percent=8))
+        self.assertFalse(result['automation']['autopilot_enabled'])
+        self.assertEqual(result['automation']['autopilot_settings']['idle_chance_percent'],8)
+        for previous in ('fixture', None):
+            data=dict(uid=42,revision=1000,settings=dict(enabled=True))
+            if previous:
+                data['session']=previous
+            code,_ = await self.relay._request('POST',path,json.dumps(data).encode())
+            self.assertEqual(code,409)
+        await self.groups('B', revision=2)
+        self.assertFalse(b.automation.configure.await_args.args[0]['autopilot']['enabled'])
+        self.assertFalse((await self.status())['automation']['autopilot_enabled'])
 
     async def test_autopilot_disable_and_session_conflict_report_ownership(self):
         enabled = {'enabled': True, 'mode': 'bonus_fast'}
