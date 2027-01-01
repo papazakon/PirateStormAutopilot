@@ -489,6 +489,10 @@ class ServerAutomation:
                         self.session.map_id, self.session.map_size,
                         self.session.bonus_wave)
                     commands = self.autopilot.decide(self.autopilot_world, now)
+                    if self.autopilot.stall_event:
+                        self.session.relay.event(
+                            'autopilot_navigation_stalled', session=self.session.id,
+                            **self.autopilot.stall_event)
                     for command in commands:
                         if (self.closed or self.session.closed or
                                 not self.configured or

@@ -154,6 +154,163 @@ class PlannerTests(unittest.TestCase):
             7, 1000, 1000, 2450, 2400, False, 0.0)
         return world
 
+    def test_southwest_overrun_stays_on_water_and_keeps_pickup_disk(self):
+        from ballad_tactics import island_marker
+        for origin, target in (((1228, 3588), (1326, 3741)),
+                               ((1876, 3534), (1678, 3716))):
+            world = self.world()
+            world.wave = 8
+            world.npcs.clear()
+            world.position_value = origin
+            world.chests = {20: (*target, 0.)}
+            markers = set()
+            for seed in range(100):
+                planner = AutopilotPlanner(settings(), random.Random(seed))
+                move, = planner.decide(world, 0.)
+                end = struct.unpack('>hh', move.messages[0][1])
+                markers.add(end)
+                self.assertEqual((move.reason, move.target), ('chest', 20))
+                self.assertFalse(island_marker(end, world.map_size))
+                self.assertLessEqual(planner._segment_distance(target, origin, end), 36)
+            self.assertGreater(len(markers), 5)
+
+    def test_island_trim_preserves_all_disks_and_only_applies_to_ballad_size(self):
+        from ballad_tactics import island_marker
+        world = self.world()
+        pos, end = (1300, 3200), (1320, 4210)
+        world.chests = {5: (1310, 3550, 0.), 6: (1320, 3740, 0.)}
+        planner = AutopilotPlanner(settings())
+        adjusted = planner._water_marker(world, pos, end, 'chest', 6)
+        self.assertFalse(island_marker(adjusted, world.map_size))
+        for pt in world.chests.values():
+            self.assertLessEqual(planner._segment_distance(pt[:2], pos, adjusted), 36)
+        world.map_size = (5000, 5000)
+        self.assertEqual(planner._water_marker(world, pos, end, 'chest', 6), end)
+
+    def test_confirmed_short_sweep_survives_distant_monster_arrival(self):
+        world = self.world()
+        world.npcs.clear()
+        world.chests = {20: (2400, 2580, 0.)}
+        planner = AutopilotPlanner(settings(), random.Random(12))
+        first, = planner.decide(world, 0.)
+        planner.mark_dispatched(first, 0.)
+        confirm_move(world, first, .04)
+        planner.decide(world, .04)
+        world.apply(1012, object_body(7, x=3500, y=2400), .1)
+        self.assertFalse(any(c.reason == 'attack_range'
+                             for c in planner.decide(world, .26)))
+        self.assertEqual(planner.move_target, 20)
+
+    def test_stationary_ship_changes_pickup_despite_spawn_and_wave_change(self):
+        for origin, target, alternate in (
+                ((1228, 3588), (1326, 3741), (1740, 3300)),
+                ((1876, 3534), (1678, 3716), (2250, 3200))):
+            with self.subTest(origin=origin):
+                world = self.world()
+                world.wave = 8
+                world.position_value = origin
+                world.npcs.clear()
+                world.chests = {20: (*target, 0.)}
+                planner = AutopilotPlanner(settings(), random.Random(31))
+                for now in (0., .56):
+                    move, = planner.decide(world, now)
+                    self.assertEqual((move.reason, move.target), ('chest', 20))
+                    planner.mark_dispatched(move, now)
+                    planner.decide(world, now + .44)
+                    if now == 0:
+                        self.assertFalse(planner.passage.marks)
+                    else:
+                        self.assertEqual(planner.stall_event['position'], origin)
+                world.chests[21] = (*alternate, 1.)
+                world.apply(1012, object_body(7, x=origin[0]+150, y=origin[1]), 1.)
+                world.wave += 1
+                commands = planner.decide(world, 1.12)
+                self.assertIsNone(planner.stall_event)
+                self.assertIn(('attack', 7), [(c.kind, c.target) for c in commands])
+                move, = [c for c in commands if c.kind == 'move']
+                self.assertEqual((move.reason, move.target), ('chest', 21))
+                self.assertTrue(planner.passage.blocked(origin, target))
+                world.reset(13, (4800, 4800), 1)
+                world.position_value = origin
+                planner.decide(world, 1.2)
+                self.assertFalse(planner.passage.marks)
+
+    def test_same_approach_ack_then_stop_does_not_deadlock(self):
+        world = self.world()
+        world.npcs[7].x = 3190
+        planner = AutopilotPlanner(settings(), random.Random(7))
+        for tick in range(150):
+            t = tick / 100
+            for move in planner.decide(world, t):
+                self.assertEqual(move.kind, 'move')
+                if move.reason == 'bypass':
+                    point = struct.unpack('>hh', move.messages[0][1])
+                    self.assertFalse(planner.passage.blocked((2400, 2400), point))
+                    self.assertGreater(abs(point[1] - 2400), 120)
+                    return
+                planner.mark_dispatched(move, t)
+                confirm_move(world, move, t + .001)
+                world.apply(1077, struct.pack('>Ihh', 5, 2400, 2400), t + .002)
+        self.fail('accepted but immediately stopped route was not replaced')
+
+    def test_blocked_only_pickup_takes_a_side_route_and_retries_from_new_angle(self):
+        world = self.world()
+        world.npcs.clear()
+        world.chests = {20: (2670, 2400, 0.)}
+        planner = AutopilotPlanner(settings(), random.Random(9))
+        for t in (0., .56):
+            move, = planner.decide(world, t)
+            planner.mark_dispatched(move, t)
+            planner.decide(world, t + .44)
+        side, = planner.decide(world, 1.12)
+        self.assertEqual(side.reason, 'bypass')
+        planner.mark_dispatched(side, 1.12)
+        confirm_move(world, side, 1.2, 600)
+        planner.decide(world, 1.2)
+        resumed, = planner.decide(world, 1.83)
+        self.assertEqual((resumed.reason, resumed.target), ('chest', 20))
+
+    def test_no_obstacle_from_manual_override_progress_or_failed_write(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings(), random.Random(9))
+        world.npcs.clear()
+        world.chests[20] = (2800, 2400, 0.)
+        first, = planner.decide(world, 0.)
+        planner.command_failed(first, .02)
+        self.assertEqual(planner.passage.attempts, 0)
+        mem = planner.passage
+        for t in (0., .5):
+            mem.sent((2400, 2400), (2800, 2400), t)
+        self.assertFalse(mem.stalled((2450, 2400), .96))
+        for t in (1., 1.5):
+            mem.sent((2450, 2400), (2800, 2400), t)
+        planner.manual_movement(1.7)
+        self.assertFalse(mem.stalled((2450, 2400), 2.))
+        self.assertFalse(mem.marks)
+
+    def test_blocked_directions_expire_and_do_not_exclude_other_approaches(self):
+        from ballad_tactics import PassageMemory
+        memory = PassageMemory()
+        pos = (1100, 1350)
+        for t in (0., .5):
+            memory.sent(pos, (1400, 1350), t)
+        self.assertTrue(memory.stalled(pos, .95))
+        self.assertTrue(memory.blocked(pos, (1300, 1370)))
+        self.assertFalse(memory.blocked((1250, 1100), (1300, 1370)))
+        self.assertFalse(memory.blocked(pos, (1100, 1700)))
+        memory.stalled(pos, 46)
+        self.assertFalse(memory.blocked(pos, (1400, 1350)))
+
+    def test_all_deferred_chests_do_not_reactivate_immediately(self):
+        world = self.world()
+        world.npcs.clear()
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        planner.decide(world, 0.)
+        world.chests[20] = (2650, 2400, 0.)
+        planner.deferred_chests[20] = 8.
+        self.assertNotEqual(planner._movement(world, world.position(1), 1., 380)[1], 'chest')
+        self.assertEqual(planner._movement(world, world.position(9), 9., 380)[1], 'chest')
+
     def test_zero_delay_attacks_new_target_immediately(self):
         world = self.world()
         planner = AutopilotPlanner(settings(), random.Random(1))
