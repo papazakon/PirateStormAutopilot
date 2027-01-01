@@ -358,7 +358,17 @@ class GameSession(FinisherMixin):
         uid = self.uid
         if self.closed or runtime is None or runtime.closed:
             return
-        await runtime.configure(self.relay.profile_for(uid))
+        profile = self.relay.profile_for(uid)
+        if not getattr(runtime, 'configured', False) and profile.get('armed'):
+            # A process-local profile can outlive a disconnected controller.
+            # Apply the same persistence rules as the on-disk profile. Live
+            # edits and switches in this runtime are not a reconnect.
+            rows = profile.get('groups', ())
+            retained = {i for i in profile['armed'] if 0 <= i < len(rows)
+                        and (rows[i].get('activation') == 'toggle' or
+                             rows[i].get('auto_start'))}
+            profile = dict(profile, armed=retained)
+        await runtime.configure(profile)
         if (not self.closed and self.automation is runtime and not runtime.closed
                 and self.uid == uid):
             self.automation_configured = True

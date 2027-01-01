@@ -6,12 +6,21 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.41` is `2027.01.01.40`.
+The release baseline for `2027.01.01.42` is `2027.01.01.41`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- A held or queued key belongs to a group row. Preserve row identity on
+  save and drag. Resolve its current index on the UI thread. A successful
+  list edit supersedes old index-based requests and publishes the remapped
+  active set. Only apply confirmations from the matching session and list
+  revision. A fresh runtime restores toggles and permanent groups only.
+  Bind ownership and the layout barrier live in `bind_system.py`, with
+  reply filtering in `client_control.py`. Test saving and moving together
+  with two held keys, delayed replies, failed storage and a new connection.
 
 - The top group has strict priority. Check readiness in list order before
   dispatch, including after the scheduled wait. An interrupted group stays

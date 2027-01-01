@@ -66,6 +66,22 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.session.finisher_revision, 8 if uid == 1 else 0)
                 self.assertFalse(self.session.automation_configured)
 
+    async def test_reconnect_does_not_inherit_holds_or_single_actions(self):
+        runtime = self.runtime()
+        self.session.automation_configured = False
+        profile = self.relay.profile_for(1)
+        profile.update(groups=[dict(activation=mode, actions=[dict(type='order', id=5)])
+                               for mode in ('hold', 'single', 'toggle')],
+                       armed={0, 1, 2})
+        # Record the scheduler inputs without performing actions.
+        runtime.set_group_state = Mock()
+        await self.session._configure_automation()
+        runtime.set_group_state.assert_called_once_with(2, True)
+        runtime.set_group_state.reset_mock()
+        await runtime.configure(dict(profile, armed={0, 2}))
+        self.assertEqual([call.args for call in runtime.set_group_state.call_args_list],
+                         [(0, True), (2, True)])
+
     async def test_old_runtime_unavailable_during_delayed_drain(self):
         old = self.runtime()
         self.session.group_switch_floor = 41
