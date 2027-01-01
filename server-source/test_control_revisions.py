@@ -42,6 +42,80 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, 200)
         return reply['sessions'][0]
 
+    async def test_completion_orders_snapshots_without_another_key_press(self):
+        state = {'armed': [0]}
+        self.session.automation.status = lambda: dict(state)
+        first = (await self.status())['automation']
+        state['armed'] = []
+        second = (await self.status())['automation']
+        self.assertEqual(second['state_revision'], first['state_revision'])
+        self.assertGreater(second['group_snapshot_no'], first['group_snapshot_no'])
+        self.assertEqual(second['group_snapshot_no'],
+                         (await self.status())['automation']['group_snapshot_no'])
+
+    async def test_lost_stop_retried_after_a_newer_press(self):
+        a = self.session.automation
+        a.set_group_state = Mock(return_value=True)
+        a.stop_all = Mock()
+        await self.post('/v1/groups/config', groups=[{'name':'A'}, {'name':'B'}], revision=5)
+        for index, rev in [(0, 7), (1, 9)]:
+            await self.post('/v1/groups/state', expected_groups_revision=5,
+                            index=index, revision=rev, active=True)
+        for _ in range(2):
+            result = await self.post('/v1/groups/stop', revision=8)
+            self.assertEqual(self.relay.profile_for(42)['armed'], {1})
+            self.assertEqual(result['automation']['group_switch_floor'], 8)
+            self.assertEqual(result['automation']['group_switch_revisions'], {'1':9})
+        a.stop_all.assert_not_called()
+        a.set_group_state.assert_called_with(0, False)
+        self.assertEqual(a.set_group_state.call_count, 3)
+
+    async def test_independent_switches_and_stop_fence_in_reversed_delivery(self):
+        a = self.session.automation
+        a.set_group_state = Mock(return_value=True)
+        a.stop_all = Mock()
+        await self.post('/v1/groups/config', groups=[{'name':'A'}, {'name':'B'}], revision=5)
+
+        async def change(index, revision, enabled):
+            return await self.post('/v1/groups/state', expected_groups_revision=5,
+                                   index=index, revision=revision, active=enabled)
+
+        await change(1, 13, True)
+        result = await change(0, 11, True)
+        self.assertEqual(self.relay.profile_for(42)['armed'], {0, 1})
+        self.assertEqual(result['automation']['group_switch_revisions'], {'0':11, '1':13})
+        self.assertEqual(result['switch_revision'], 11)
+        await change(0, 12, False)
+        self.assertTrue((await change(0, 11, True))['stale'])
+        self.assertEqual(self.relay.profile_for(42)['armed'], {1})
+        await change(1, 13, True)
+        self.assertEqual(a.set_group_state.call_count, 3)
+        await self.post('/v1/groups/stop', revision=16)
+        self.assertTrue((await change(1, 15, True))['stale'])
+        self.assertFalse(self.relay.profile_for(42)['armed'])
+        self.assertEqual(a.set_group_state.call_count, 3)
+        await change(0, 17, True)
+        self.assertEqual(self.relay.profile_for(42)['armed'], {0})
+        await self.groups('moved', revision=6)
+        data = dict(uid=42, session='fixture', index=0, revision=18, active=True,
+                    expected_groups_revision=5)
+        code, reply = await self.relay._request('POST','/v1/groups/state',json.dumps(data).encode())
+        self.assertEqual((code,reply['error']), (409,'group configuration changed'))
+        self.assertEqual(a.set_group_state.call_count, 4)
+
+    async def test_bound_writes_never_follow_uid_to_another_session(self):
+        a = self.session.automation
+        a.set_repair, a.set_group_state, a.stop_all = Mock(), Mock(), Mock()
+        for path in ('groups/state', 'groups/config', 'groups/stop', 'repair/config',
+                     'arena/config', 'arm', 'cancel', 'autopilot/config'):
+            data = dict(uid=42, session='previous', revision=19, active=True,
+                        enabled=True, index=0, threshold=500, delay_ms=0, settings={})
+            code, _ = await self.relay._request('POST','/v1/'+path,json.dumps(data).encode())
+            self.assertEqual(code,409,path)
+        for fn in (a.set_repair, a.set_group_state, a.stop_all, a.configure,
+                   a.set_autopilot, self.session.arm, self.session.cancel):
+            fn.assert_not_called()
+
     async def test_group_revision_is_persistent_and_independent_of_activation(self):
         self.relay.profile_for(42)['state_revision'] = 99
         first = await self.groups('first', revision=5)

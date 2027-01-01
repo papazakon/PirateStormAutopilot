@@ -106,7 +106,7 @@ class ServerAutomation:
             if self.closed or self.session.closed:
                 return {'ok': False, 'error': 'game session closed'}
             future = asyncio.run_coroutine_threadsafe(
-                self._owned_group_send(payload, self.groups.cancel),
+                self._owned_group_send(payload, self.groups.dispatch_guard()),
                 self.session.relay.loop)
             self._group_futures.add(future)
         try:
@@ -165,12 +165,12 @@ class ServerAutomation:
             if not 0 <= index < len(self.groups.groups):
                 raise ValueError('invalid group index')
             armed = index in self.groups.armed_indices
-        if active and not armed:
-            if not self.groups.arm(index, self._send_from_group_thread):
-                return False
-            self.groups.trigger(index, self._send_from_group_thread)
-        elif not active and armed:
-            self.groups.disarm(index)
+            if active and not armed:
+                if not self.groups.arm(index, self._send_from_group_thread):
+                    return False
+                self.groups.trigger(index, self._send_from_group_thread, require_armed=True)
+            elif not active and armed:
+                self.groups.disarm(index)
         self._publish_armed()
         return True
 

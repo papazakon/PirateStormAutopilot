@@ -79,6 +79,19 @@ def validate_group(source):
     }
 
 
+class _DispatchGuard:
+    """One run only. Re-evaluate priority after the final scheduled wait."""
+    def __init__(self, controller):
+        self.controller = controller
+        self.cancel = controller.cancel
+
+    def is_set(self):
+        c = self.controller
+        with c.keeper.lock:
+            return (self.cancel.is_set() or self.cancel is not c.cancel
+                    or c._yield_to_priority())
+
+
 class GroupController:
     RESPONSE_TIMEOUT_S = 1.2
     MAX_RESPONSE_RETRIES = 10
@@ -100,7 +113,8 @@ class GroupController:
         self.active_group_index = None
         self.armed_indices = set()
         self.one_shot_indices = set()
-        self.repeat_cursor = 0
+        self._yielded = False
+        self._released_at = None
         self.repeat_sender = None
         self.last_cycle_finished = 0.0
         self.cancel = threading.Event()
@@ -504,12 +518,43 @@ class GroupController:
                 return 'skip:нет выбранной цели'
         return 'ready'
 
+    def dispatch_guard(self):
+        return _DispatchGuard(self)
+
+    def _first_ready(self, armed):
+        """Under keeper.lock, list position is priority. Never queue a turn."""
+        return next((i for i in sorted(armed) if self._repeat_ready(i)), None)
+
+    def _pick_armed(self):
+        index = self._first_ready(self.armed_indices)
+        # A single run with no usable actions must still finish and disarm.
+        if index is None:
+            return min(self.one_shot_indices & self.armed_indices, default=None)
+        return index
+
+    def _yield_to_priority(self):
+        """Only between actions. The next pass starts from the first row."""
+        index = self.active_group_index
+        if index is not None and index in self.armed_indices and not self._yielded:
+            self._yielded = self._first_ready(
+                i for i in self.armed_indices if i < index) is not None
+        return self._yielded
+
     def trigger(self, index, send, *, require_armed=False):
         with self.keeper.lock:
             if not self.keeper.running or self.busy or not 0 <= index < len(self.groups):
                 return False
             if require_armed and index not in self.armed_indices:
                 return False
+            if require_armed:
+                # A higher priority press may have arrived after the wake-up.
+                index = self._pick_armed()
+                if index is None:
+                    return False
+            self._yielded = False
+            self._released_at = None
+            self.current_key = None
+            self.attempts = []
             # A queued operation retains the cancellation of its original run.
             self.cancel = threading.Event()
             self.busy = True
@@ -541,6 +586,7 @@ class GroupController:
             self.armed_indices.clear()
             self.one_shot_indices.clear()
             self.repeat_sender = None
+            self._released_at = None
             self.cancel.set()
             self.repeat_signal.set()
             self.response_signal.set()
@@ -567,6 +613,10 @@ class GroupController:
             if not self.armed_indices:
                 self.repeat_sender = None
             if self.active_group_index in removed:
+                # A release invalidates queued writes immediately. A write
+                # already committed may still start the shared cooldown.
+                if self.attempts and getattr(self.keeper, 'precise_server_schedule', False):
+                    self._released_at = self.attempts[-1].get('actual_at')
                 self.cancel.set()
                 self.response_signal.set()
             self.repeat_signal.set()
@@ -625,20 +675,17 @@ class GroupController:
                 if not self.keeper.running:
                     return
                 armed = sorted(self.armed_indices)
-                once = [i for i in armed if i in self.one_shot_indices]
-                ready_indices = [i for i in armed if i not in self.one_shot_indices
-                                 and self._repeat_ready(i)]
-                index = (once[0] if once else
-                         ready_indices[self.repeat_cursor % len(ready_indices)]
-                         if ready_indices else None)
+                index = None if self.busy else self._pick_armed()
                 sender = self.repeat_sender
                 ready = (index is not None and sender is not None and
                          self.keeper.enabled and not self.busy)
-                wait = (max(0, self.last_cycle_finished + .05 - time.monotonic())
-                        if ready else self._next_wake(armed))
+                if ready:
+                    same = self.groups[index] is getattr(self, '_last_run_reference', None)
+                    wait = max(0, self.last_cycle_finished + .05 - time.monotonic()) if same else 0
+                else:
+                    wait = self._next_wake(armed)
             if ready and not wait:
-                if self.trigger(index, sender, require_armed=True):
-                    self.repeat_cursor += 1
+                self.trigger(index, sender, require_armed=True)
                 continue
             self.repeat_signal.wait(wait)
 
@@ -647,8 +694,13 @@ class GroupController:
         return key not in self.confirmed and code is not None and not ((key[0] == 'order' and code == 17) or
                                          (key[0] == 'item' and code == 0))
 
-    def _sleep_until(self, deadline, reject_key=None):
+    def _sleep_until(self, deadline, reject_key=None, *, check_priority=False):
         while not self.cancel.is_set():
+            if (check_priority and self.active_group_index and len(self.armed_indices) > 1
+                    and deadline - time.monotonic() > .003):
+                with self.keeper.lock:
+                    if self._yield_to_priority():
+                        return False
             if reject_key:
                 with self.keeper.lock:
                     if self._terminal_rejection(reject_key):
@@ -670,11 +722,13 @@ class GroupController:
             if self.cancel.is_set() or (kind, ident) in self.confirmed:  # no stale retries
                 return False
             now = time.time()
+            previous = self.last_action
             self.last_action = (kind, ident, now)
             self.keeper.last_send_at = now
             self.fast_poll_until = time.monotonic() + 0.35
             self.last_sent_mono = time.monotonic()
-            if kind == 'item' and self.inventory.get(ident, {}).get('qty') is None:
+            unknown = kind == 'item' and self.inventory.get(ident, {}).get('qty') is None
+            if unknown:
                 # Until the client supplies inventory or an explicit reply,
                 # avoid a rapid repeat loop against an unknown item.
                 self.unknown_retry_at[ident] = now + 60
@@ -687,16 +741,29 @@ class GroupController:
         result = send('/send', request)
         if not result.get('ok'):
             with self.keeper.lock:
+                if result.get('error') == 'cancelled':
+                    if self.last_action == (kind, ident, now):
+                        self.last_action = previous
+                    if self.attempts and self.attempts[-1]['wall'] == now:
+                        self.attempts.pop()
+                    if unknown and self.unknown_retry_at.get(ident) == now + 60:
+                        self.unknown_retry_at.pop(ident, None)
+                    return False
                 self.mapping_uncertain = True
             raise RuntimeError(result.get('error', 'Запрос не принят'))
         return True
 
-    def _wait_for_response(self, key, timeout=None):
+    def _wait_for_response(self, key, timeout=None, *, interval_ms=801):
         """Wait for the game result belonging to the single current request."""
         deadline = time.monotonic() + (
             self.RESPONSE_TIMEOUT_S if timeout is None else max(0.0, timeout))
-        while not self.cancel.is_set():
+        while True:
             with self.keeper.lock:
+                if self.cancel.is_set():
+                    if (self._released_at is None or not self.keeper.running or
+                            key in self.confirmed or key in self.rejected):
+                        return 'cancelled', None
+                    deadline = min(deadline, self._released_at + interval_ms / 1000)
                 if key in self.confirmed:
                     return 'accepted', 0
                 if key in self.rejected:
@@ -704,9 +771,8 @@ class GroupController:
                 self.response_signal.clear()
             left = deadline - time.monotonic()
             if left <= 0:
-                return 'timeout', None
+                return ('cancelled' if self.cancel.is_set() else 'timeout'), None
             self.response_signal.wait(min(0.05, left))
-        return 'cancelled', None
 
     def _response_inferred(self, action, group):
         """Use authoritative effect/cooldown state after a missing result."""
@@ -725,10 +791,13 @@ class GroupController:
             personal_wall = self._cooldown_until(
                 action, self.orders, self.inventory)
             server_wall = self.server_global_until
-            accepted = self.accepted_global_send_mono
+            # Keep raw domain deadlines separate, but a successful activation
+            # anchors the configured inter-group interval for either type.
+            accepted = max((t for t in (self.accepted_global_send_mono,
+                                        self.item_accepted_mono) if t is not None),
+                           default=None)
             if action['type'] == 'item':
                 server_wall = self.item_global_until
-                accepted = self.item_accepted_mono
             interval = group['burst_center_ms'] / 1000
         deadline = now_mono
         if accepted is not None:
@@ -750,6 +819,8 @@ class GroupController:
             response_started = time.monotonic()
             while not self.cancel.is_set():
                 with self.keeper.lock:
+                    if self._yield_to_priority():
+                        return
                     now = time.time()
                     ready = (self.keeper.connected and self.keeper.seen_login and
                              ((self.keeper.ready and self.keeper.in_harbor is False) or
@@ -784,7 +855,7 @@ class GroupController:
                 # after the 801 ms timer has already expired.
                 prepare_at = max(
                     time.monotonic(), deadline - 0.010) if precise else deadline
-                if not self._sleep_until(prepare_at):
+                if not self._sleep_until(prepare_at, check_priority=True):
                     return
                 # Cooldown or effect state can change while waiting.
                 with self.keeper.lock:
@@ -805,6 +876,8 @@ class GroupController:
                     continue
 
                 with self.keeper.lock:
+                    if self._yield_to_priority():
+                        return
                     self.current_key = key
                     self.attempts = []
                     self.accepted_send_mono = None
@@ -814,8 +887,11 @@ class GroupController:
                     self.response_mono.pop(key, None)
                 if not self._send(
                         action, send, deadline if precise else None):
+                    if self._yielded:
+                        return
                     break
-                result, code = self._wait_for_response(key)
+                result, code = self._wait_for_response(
+                    key, interval_ms=group['burst_center_ms'])
                 if result == 'cancelled':
                     return
                 with self.keeper.lock:
@@ -878,6 +954,7 @@ class GroupController:
                 with self.keeper.lock:
                     self.keeper.note('Группа ' + group['name'] +
                                      (': отменена' if self.cancel.is_set()
+                                      else ': уступила приоритет' if self._yielded
                                       else ': отправка завершена'))
                 return
             # A new repeat cycle is gated by the server's reported global
@@ -1020,7 +1097,8 @@ class GroupController:
                 self.busy = False
                 self.busy_name = ''
                 self.active_group_index = None
-                if one_shot and reference is not None:
+                interrupted = self._yielded or self.cancel.is_set()
+                if one_shot and reference is not None and not interrupted:
                     index = next((i for i, row in enumerate(self.groups)
                                   if row is reference), None)
                     if index is not None:
@@ -1028,7 +1106,10 @@ class GroupController:
                         self.armed_indices.discard(index)
                     if not self.armed_indices:
                         self.repeat_sender = None
-                self.last_cycle_finished = time.monotonic()
+                # The anti-spin delay belongs to the group that just ran.
+                # Never borrow it from a different group with a ready action.
+                self.last_cycle_finished = 0.0 if interrupted else time.monotonic()
+                self._last_run_reference = reference
                 self.repeat_signal.set()
                 if one_shot and hasattr(self.keeper, 'armed_changed'):
                     self.keeper.armed_changed()

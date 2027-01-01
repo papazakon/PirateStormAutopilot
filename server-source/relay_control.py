@@ -50,13 +50,16 @@ def _control_log(path, code, payload, body, elapsed):
         if isinstance(data, dict) and type(data.get('revision')) is int:
             requested = data['revision']
         key = feature + '_revision'
-        applied = payload.get(key, payload.get('revision', (payload.get('automation') or {}).get(key)))
+        applied = payload.get('switch_revision', payload.get(
+            key, payload.get('revision', (payload.get('automation') or {}).get(key))))
         if type(applied) is not int:
             applied = None
     if code >= 400:
         reason = payload.get('error')
         outcome = {'game session changed': 'session_changed',
                    'waiting for game state': 'not_ready',
+                   'group configuration changed': 'groups_changed',
+                   'group unavailable': 'group_unavailable',
                    'settings storage unavailable': 'storage_unavailable',
                    'TimeoutError': 'timeout', 'IncompleteReadError': 'incomplete',
                    'ValueError': 'invalid', 'KeyError': 'missing_field',
@@ -300,6 +303,10 @@ class RelayControl:
                                 LOG.exception('group configuration rollback failed')
                         raise
                     profile = candidate
+                    # Indices have new meanings. Never carry outstanding
+                    # switches across a different group list.
+                    session.group_switch_floor = profile.get('state_revision', 0)
+                    session.group_switch_revisions = {}
                 # Even a byte-identical newer configuration supersedes delayed
                 # edits. It must not restart the currently active groups.
                 if revision is not None:
@@ -322,9 +329,20 @@ class RelayControl:
                 profile = self.profile_for(uid)
                 if not 0 <= index < len(profile.get('groups', [])):
                     raise ValueError('invalid group index')
-                if revision > profile.get('state_revision', 0):
+                # Updated clients pin the group list. Within that list a
+                # delayed click on A is independent of a newer click on B.
+                # Legacy clients retain a single ordered state stream.
+                scoped = 'expected_groups_revision' in data
+                if scoped and (type(data['expected_groups_revision']) is not int or
+                               data['expected_groups_revision'] != profile.get('groups_revision', 0)):
+                    return 409, {'error': 'group configuration changed'}
+                high = profile.get('state_revision', 0)
+                floor = vars(session).get('group_switch_floor', high)
+                switches = vars(session).get('group_switch_revisions', {})
+                current = max(floor, switches.get(str(index), 0)) if scoped else high
+                if revision > current:
                     candidate = self.profile_snapshot(uid)
-                    candidate['state_revision'] = revision
+                    candidate['state_revision'] = max(high, revision)
                     if active:
                         candidate['armed'].add(index)
                     else:
@@ -332,14 +350,22 @@ class RelayControl:
                     self.install_profile(uid, candidate)
                     try:
                         if session.automation is not None:
-                            session.automation.set_group_state(index, active)
+                            if session.automation.set_group_state(index, active) is False:
+                                self.install_profile(uid, profile)
+                                return 409, {'error': 'group unavailable'}
                     except Exception:
                         self.install_profile(uid, profile)
                         raise
                     profile = candidate
+                    current = revision
+                    session.group_switch_floor = floor if scoped else revision
+                    session.group_switch_revisions = ({**switches, str(index): revision}
+                                                      if scoped else {})
+                    session.group_snapshot_no = vars(session).get('group_snapshot_no', 0) + 1
                     self._save_state()
                 self._require_state_saved(uid)
                 return 200, {'ok': True, 'session': session.id,
+                             'switch_revision': current, 'stale': revision < current,
                              'automation': self._automation_status(session, profile)}
         if method == 'POST' and path == '/v1/groups/stop':
             data = json.loads(body)
@@ -350,18 +376,33 @@ class RelayControl:
                 if data.get('session') not in (None, session.id):
                     return 409, {'error': 'game session changed'}
                 profile = self.profile_for(uid)
-                if revision > profile.get('state_revision', 0):
+                high = profile.get('state_revision', 0)
+                floor = vars(session).get('group_switch_floor', high)
+                if revision > floor:
+                    # A lost stop can be retried after a newer press. Fence
+                    # only older switches and preserve newer explicit intent.
+                    keep = {key: value for key, value in
+                            vars(session).get('group_switch_revisions', {}).items()
+                            if value > revision}
                     candidate = self.profile_snapshot(uid)
-                    candidate['state_revision'] = revision
-                    candidate['armed'].clear()
+                    candidate['state_revision'] = max(high, revision)
+                    removed = {i for i in candidate['armed'] if str(i) not in keep}
+                    candidate['armed'].difference_update(removed)
                     self.install_profile(uid, candidate)
                     try:
                         if session.automation is not None:
-                            session.automation.stop_all()
+                            if keep:
+                                for index in sorted(removed):
+                                    session.automation.set_group_state(index, False)
+                            else:
+                                session.automation.stop_all()
                     except Exception:
                         self.install_profile(uid, profile)
                         raise
                     profile = candidate
+                    session.group_switch_floor = revision
+                    session.group_switch_revisions = keep
+                    session.group_snapshot_no = vars(session).get('group_snapshot_no', 0) + 1
                     self._save_state()
                 self._require_state_saved(uid)
                 return 200, {'ok': True, 'session': session.id,

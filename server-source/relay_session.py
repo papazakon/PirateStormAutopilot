@@ -257,6 +257,11 @@ class GameSession(FinisherMixin):
                 return
             if previous != uid:
                 self.finisher_revision = 0
+            # The next runtime takes its revision floor from the saved profile.
+            # No per-index state belongs to a replacement group list.
+            vars(self).pop('group_switch_floor', None)
+            vars(self).pop('group_switch_revisions', None)
+            vars(self).pop('_reported_armed', None)
             self.finisher_reply = None
             self.selected = None
             self.last_hp.clear()

@@ -68,6 +68,8 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_old_runtime_unavailable_during_delayed_drain(self):
         old = self.runtime()
+        self.session.group_switch_floor = 41
+        self.session.group_switch_revisions = {'0': 43}
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def drain():
@@ -83,6 +85,8 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(old.closed and old.repair_task.done())
             self.assertTrue(self.session.upstream_lock.locked())
             self.assertEqual(self.session.uid, 2)
+            self.assertNotIn('group_switch_floor', vars(self.session))
+            self.assertNotIn('group_switch_revisions', vars(self.session))
             self.assertIsNone(self.session.automation)
             self.assertFalse(self.session.automation_configured)
         finally:

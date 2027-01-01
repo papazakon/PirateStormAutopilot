@@ -196,9 +196,19 @@ class RelayState:
             if key not in ('enabled', 'mode')})
         runtime.setdefault('autopilot_npcs', 0)
         runtime.setdefault('autopilot_chests', 0)
+        # Completion of a single run can change the set without a control write.
+        # Give these snapshots an order too, so a late ACK cannot resurrect it.
+        signature = tuple(sorted(runtime.get('armed', ())))
+        if signature != vars(session).get('_reported_armed', None):
+            session._reported_armed = signature
+            session.group_snapshot_no = vars(session).get('group_snapshot_no', 0) + 1
         runtime.update(catalog_ready=bool(session.automation is not None and
                                            getattr(session, 'automation_configured', False)),
                        state_revision=profile.get('state_revision', 0),
+                       group_switch_floor=vars(session).get('group_switch_floor',
+                                                  profile.get('state_revision', 0)),
+                       group_switch_revisions=dict(vars(session).get('group_switch_revisions', {})),
+                       group_snapshot_no=vars(session).get('group_snapshot_no', 0),
                        groups_revision=profile.get('groups_revision', 0),
                        group_hash=profile.get('group_hash', ''),
                        repair_revision=profile.get('repair_revision', 0),

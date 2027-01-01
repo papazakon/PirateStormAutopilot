@@ -6,12 +6,22 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.40` is `2027.01.01.39`.
+The release baseline for `2027.01.01.41` is `2027.01.01.40`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- The top group has strict priority. Check readiness in list order before
+  dispatch, including after the scheduled wait. An interrupted group stays
+  armed and restarts at row one. Skip unavailable actions and apply the
+  configured remaining-effect threshold. Never interrupt an in-flight write.
+- A confirmed list revision scopes independent per-index switches. Stop and
+  reorder fence older switches. The host can issue a release while a press
+  awaits its reply. Never poll for status before a bound switch. Keep the
+  session, revision and pending intent distinct from the last observed state.
+  Reconcile ambiguous results only against fresh, matching observations.
 
 - Explicit autopilot settings survive normalization, saving and restart. Only
   missing values and explicit resets select defaults.

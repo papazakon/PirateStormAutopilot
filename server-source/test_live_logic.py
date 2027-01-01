@@ -285,6 +285,93 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.catalog()['orders'], {5: True, 6: False})
         self.assertFalse(self.s.up_writer.sent)
 
+    async def test_release_after_write_before_reply_does_not_open_a_second_slot(self):
+        a, sink = self.a, self.s.up_writer
+        g = a.groups
+        g.groups = [validate_group(dict(activation='hold',
+                    actions=[dict(type='order', id=i)])) for i in (5, 6)]
+        a.set_group_state(0, True)
+        await asyncio.wait_for(sink.ready.wait(), 1)
+        sink.ready.clear()
+        a.set_group_state(0, False)
+        a.set_group_state(1, True)
+        await asyncio.sleep(.035)
+        self.assertEqual(g.armed_indices, {1})
+        self.assertEqual(len(sink.sent), 1)
+        a.observe('in', 1580, struct.pack('>iB', 5, 0))
+        await asyncio.wait_for(sink.ready.wait(), 1.1)
+        self.assertEqual(len(sink.sent), 2)
+        self.assertAlmostEqual(sink.sent[1][0]-sink.sent[0][0], .801, delta=.025)
+        a.stop_all()
+
+    async def test_strict_priority_preempts_then_restarts_single_without_old_cursor(self):
+        a, sink = self.a, self.s.up_writer
+        g = a.groups
+        def group(mode, *ids):
+            return validate_group(dict(activation=mode, actions=[
+                dict(type='order', id=i) for i in ids]))
+        g.groups = [group('hold', 5), group('single', 6, 8)]
+        g.orders = {i: dict(unlocked=True, cooldown=60000) for i in (5, 6, 8)}
+        async def take(ident):
+            await asyncio.wait_for(sink.ready.wait(), 1.4)
+            sink.ready.clear()
+            self.assertEqual(struct.unpack_from('>Hi', sink.sent[-1][1], 13),
+                             (1579, ident))
+            a.observe('in', 1580, struct.pack('>iB', ident, 0))
+        a.set_group_state(1, True)
+        await take(6)
+        await asyncio.sleep(.035)
+        a.set_group_state(0, True)
+        # The first order of the interrupted group becomes usable again.
+        a.observe('in', 1581, struct.pack('>ii', 6, 0))
+        await take(5)
+        await take(6)
+        await take(8)
+        await asyncio.sleep(.04)
+        self.assertEqual(g.armed_indices, {0})
+        self.assertEqual(len(sink.sent), 4)
+        gaps = [b[0]-x[0] for x,b in zip(sink.sent, sink.sent[1:])]
+        self.assertTrue(all(.800 <= gap < .910 for gap in gaps), gaps)
+
+    async def test_priority_at_final_dispatch_and_effect_threshold(self):
+        g = self.a.groups
+        g.groups = [validate_group(dict(activation='toggle',
+                    actions=[dict(type='order', id=i)])) for i in (5, 6, 8)]
+        with g.keeper.lock:
+            g.active_group_index = 1
+            g.armed_indices = {0, 1, 2}
+            g.one_shot_indices = {2}
+            g.cancel = threading.Event()  # trigger() creates a fresh event per run.
+            guard = g.dispatch_guard()
+            try:
+                # Do not reserve a slot for a pending personal cooldown.
+                g.orders[5] = dict(cooldown_until=time.time()+.5)
+                self.assertEqual(g._pick_armed(), 1)
+                self.assertFalse(guard.is_set())
+                g.orders.clear()
+                g.buffs[139] = dict(until=time.time()+25)
+                self.assertFalse(guard.is_set())
+                g.buffs[139]['until'] = time.time()+20
+                self.assertTrue(guard.is_set())
+                self.assertEqual(g._pick_armed(), 0)
+                g.groups[0]['threshold'] = 3
+                self.assertEqual(g._pick_armed(), 1)
+                g.groups[0]['skip_active'] = False
+                self.assertEqual(g._pick_armed(), 0)
+            finally:
+                g.armed_indices.clear()
+                g.one_shot_indices.clear()
+                g.active_group_index = None
+
+    def test_group_item_and_order_share_accepted_window_in_both_directions(self):
+        g = self.a.groups
+        cfg = validate_group({})
+        for before, after in [('item', 'order'), ('order', 'item')]:
+            sent = time.monotonic() - .28
+            g._record_accepted_send((before, 5), sent)
+            due = g._response_driven_deadline(dict(type=after, id=6), cfg)
+            self.assertAlmostEqual(due, sent + .801, places=5)
+
     async def test_group_cycle(self):
         s = self.s
         actions = [{'type':'order','id':i} for i in (5,6,8,9)]
