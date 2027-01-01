@@ -3,24 +3,42 @@
 import math
 
 
-# Conservative inner ellipses from the original 13:4800:4800 navigation
-# map. Observed water overlaps some of the old outlines. Use these ONLY
-# for marker placement, never to discard a pickup or clip a sailing area.
-_ISLAND_CORES = (
-    (710, 1660, 205, 158), (1230, 1460, 194, 151),
-    (2450, 1210, 470, 350), (3380, 960, 205, 162),
-    (320, 2830, 205, 169), (4070, 3070, 194, 162),
-    (1400, 3380, 91, 69), (3780, 3450, 144, 108),
-    (1320, 4210, 644, 460), (2210, 4160, 212, 184),
-)
+class TurnClock:
+    """Compare two motion clocks against confirmed positions, not ACK latency."""
 
+    def __init__(self):
+        self.previous = None
+        self.votes = []
+        self.by_write = False
 
-def island_marker(point, size):
-    if tuple(size) != (4800, 4800):
-        return False
-    x, y = point
-    return any(abs(x - cx) < rx and ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 < 1
-               for cx, cy, rx, ry in _ISLAND_CORES)
+    def observe(self, seq, points, written, received, duration_ms):
+        previous = self.previous
+        self.previous = (seq, points, written, received, duration_ms)
+        if previous is None or not points:
+            return
+        old_seq, path, sent, ack, ms = previous
+        if seq != old_seq + 1 or len(path) != 2 or ms <= 0 or written <= sent:
+            return
+        first, end = path
+        length = math.dist(first, end)
+        travelled = math.dist(first, points[0])
+        remaining = math.dist(points[0], end)
+        # Exclude finished legs, diversions and samples with no power to
+        # discriminate the two clocks. They must not move the decision.
+        if (remaining < 45 or travelled + remaining > length + 4 or
+                travelled < 18 or received < written):
+            return
+        speed = length * 1000 / ms
+        a = abs(travelled - speed * (written - sent))
+        b = abs(travelled - speed * (received - ack))
+        if min(a, b) > 10 or abs(a - b) < 6:
+            return
+        self.votes = self.votes[-9:] + [1 if a < b else -1]
+        support = sum(self.votes)
+        if support >= 3:
+            self.by_write = True
+        elif support <= -3:
+            self.by_write = False
 
 
 class PassageMemory:

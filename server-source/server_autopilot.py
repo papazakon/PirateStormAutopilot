@@ -14,15 +14,17 @@ from collections import deque
 from dataclasses import dataclass
 
 if __package__:
+    from .ballad_chart import BalladChart
     from .autopilot_settings import (PATROL_MAX, ballad_progress,
                                      normalize_autopilot_settings, patrol_distance)
-    from .ballad_tactics import (ApproachWatch, EdgeCoverage, PassageMemory,
-                                  island_marker, pickup_before_intercept)
+    from .ballad_tactics import (ApproachWatch, EdgeCoverage, PassageMemory, TurnClock,
+                                  pickup_before_intercept)
 else:
+    from ballad_chart import BalladChart
     from autopilot_settings import (PATROL_MAX, ballad_progress,
                                     normalize_autopilot_settings, patrol_distance)
-    from ballad_tactics import (ApproachWatch, EdgeCoverage, PassageMemory,
-                                 island_marker, pickup_before_intercept)
+    from ballad_tactics import (ApproachWatch, EdgeCoverage, PassageMemory, TurnClock,
+                                 pickup_before_intercept)
 
 
 LOOT_GRAPHICS = frozenset((1, 4, 5, 6, 11, 12, 13, 14, 15, 30))
@@ -33,7 +35,7 @@ MANUAL_MOVE_QUIET = 2.5
 SUPERSEDED_MOVE_GRACE = 3.0
 CHEST_PICKUP_RADIUS = 36.0
 CHEST_CLUSTER_LINK = 320.0
-CHEST_DEFER_SECONDS = 8.0
+CHEST_DEFER_SECONDS = 1.65
 LOOT_MEMORY_SECONDS = 270.0
 LOOT_VISIBILITY_EXIT = 850.0
 LOOT_RECHECK_DISTANCE = 720.0
@@ -179,6 +181,7 @@ class AutopilotWorld:
 
     def __init__(self, owner_uid=None):
         self.owner_uid = owner_uid
+        self.chart = BalladChart()
         self.map_id = None
         self.map_size = None
         self.wave = 0
@@ -195,6 +198,9 @@ class AutopilotWorld:
         self.generation = 0
         self.attack_abort_seq = 0
         self.last_attack_abort = None
+
+    def ballad_chart_active(self):
+        return self.map_id == 13 and self.map_size == (4800, 4800)
 
     def reset(self, map_id, map_size, wave=0):
         self.map_id = map_id
@@ -240,6 +246,8 @@ class AutopilotWorld:
                     not (0 <= x < self.map_size[0] and 0 <= y < self.map_size[1])):
                 return False
             self.position_value = (x, y)
+            if self.ballad_chart_active():
+                self.chart.water(self.position_value)
             self.move = None
             return True
         if kind == 1012:
@@ -249,6 +257,8 @@ class AutopilotWorld:
             uid = row['uid']
             if uid == self.owner_uid:
                 self.position_value = row['x'], row['y']
+                if self.ballad_chart_active():
+                    self.chart.water(self.position_value)
                 self.move = None
             elif row['kind'] in (0, 1) and not row['human']:
                 self.npcs[uid] = Npc(
@@ -262,6 +272,9 @@ class AutopilotWorld:
             uid, points, duration = row
             if uid == self.owner_uid:
                 self.position_value = tuple(points[0])
+                if self.ballad_chart_active():
+                    for point in points:
+                        self.chart.water(point)
                 self.move = points, now, duration
                 if duration >= 250:
                     speed = sum(math.dist(a, b) for a, b in zip(points, points[1:])) * 1000 / duration
@@ -319,6 +332,8 @@ class AutopilotWorld:
                     0 <= x < 30_000 and 0 <= y < 30_000):
                 self.unseen_loot.pop(uid, None)
                 self.chests[uid] = (x, y, now)
+                if self.ballad_chart_active():
+                    self.chart.water((x, y))
                 return True
         if kind == 1067 and len(data) >= 4:
             uid = struct.unpack_from('>I', data)[0]
@@ -352,6 +367,7 @@ class AutopilotPlanner:
         self.watch = ApproachWatch()
         self.coverage = EdgeCoverage()
         self.passage = PassageMemory()
+        self.turn_clock = TurnClock()
         self.switch_ready_at = 0.0
         self.attack_retry_at = 0.0
         self.attack_range = BONUS_ATTACK_RANGE
@@ -383,7 +399,10 @@ class AutopilotPlanner:
         self.loot_heading = None
         self.chest_route = []
         self.chest_route_signature = None
+        self.crossing = None
         self.stall_event = None
+        self.failed_markers = deque(maxlen=4)
+        self.suspect_markers = ()
         self.last_decide_at = 0.0
 
     def configure(self, settings):
@@ -426,6 +445,7 @@ class AutopilotPlanner:
         self.watch.reset()
         self.coverage = EdgeCoverage()
         self.passage = PassageMemory()
+        self.turn_clock = TurnClock()
         self.target_ready.clear()
         self.switch_ready_at = 0.0
         self.attack_retry_at = 0.0
@@ -458,7 +478,10 @@ class AutopilotPlanner:
         self.loot_heading = None
         self.chest_route.clear()
         self.chest_route_signature = None
+        self.crossing = None
         self.stall_event = None
+        self.failed_markers = deque(maxlen=4)
+        self.suspect_markers = ()
         self.last_decide_at = 0.0
 
     def _seconds(self, name):
@@ -549,7 +572,7 @@ class AutopilotPlanner:
         phase = (math.atan2(vector_y, vector_x) % math.tau / math.tau *
                  MOVE_PHASE_SECONDS)
         ordered = sorted(self.move_response_ms)
-        floor = ordered[min(len(ordered) - 1, max(0, len(ordered) // 10))]
+        floor = ordered[0]
         return phase, strength, max(.005, min(.180, floor / 1000.0))
 
     def _movement_phase_ready(self, world, now):
@@ -557,6 +580,8 @@ class AutopilotPlanner:
         return now >= self.next_steer_at
 
     def _turn_at(self, world, now):
+        if self.turn_clock.by_write:
+            return now
         timing = self._phase_timing(world)
         if timing is None:
             return now
@@ -603,7 +628,7 @@ class AutopilotPlanner:
                             continue
                         if (math.dist(pos, candidate) <= distance * 1.10 and
                                 all(self._segment_distance(p, pos, candidate)
-                                    <= CHEST_PICKUP_RADIUS and
+                                    <= max(13, self._segment_distance(p, pos, goal)) and
                                     self._segment_progress(p, pos, candidate) <= 1
                                     for p in covered)):
                             waypoint, best = candidate, delta
@@ -652,7 +677,7 @@ class AutopilotPlanner:
     def _water_marker(self, world, pos, point, reason, target):
         """Shorten a risky overrun without cutting off a pickup disk."""
         size = world.map_size
-        if not island_marker(point, size):
+        if not world.ballad_chart_active() or not world.chart.risky(point):
             return point
         length = math.dist(pos, point)
         if length < 1:
@@ -670,7 +695,7 @@ class AutopilotPlanner:
         ux, uy = (point[0] - pos[0]) / length, (point[1] - pos[1]) / length
         for back in range(24, int(length) - 60, 24):
             short = self._clamp((point[0] - ux * back, point[1] - uy * back), size)
-            if (not island_marker(short, size) and not self.passage.blocked(pos, short)
+            if (not world.chart.risky(short) and not self.passage.blocked(pos, short)
                     and preserves(short)):
                 return short
         if disks:
@@ -678,7 +703,7 @@ class AutopilotPlanner:
             last = max(disks, key=lambda p: self._segment_progress(p, pos, point))
             t = max(0., min(1., self._segment_progress(last, pos, point)))
             foot = self._clamp((pos[0] + ux * length * t, pos[1] + uy * length * t), size)
-            for candidate in sorted((foot, last), key=lambda p: island_marker(p, size)):
+            for candidate in sorted((foot, last), key=world.chart.risky):
                 if (math.dist(candidate, pos) > CHEST_PICKUP_RADIUS and
                         not self.passage.blocked(pos, candidate) and preserves(candidate)):
                     return candidate
@@ -689,7 +714,7 @@ class AutopilotPlanner:
             a = math.atan2(uy, ux) + theta
             step = min(260, length)
             side = self._clamp((pos[0] + step * math.cos(a), pos[1] + step * math.sin(a)), size)
-            if (math.dist(pos, side) > 60 and not island_marker(side, size)
+            if (math.dist(pos, side) > 60 and not world.chart.risky(side)
                     and not self.passage.blocked(pos, side)):
                 return side
         return point
@@ -776,7 +801,7 @@ class AutopilotPlanner:
             yield_units = sum(1 / (1 + (math.dist(first, row[2]) /
                                      CHEST_CLUSTER_LINK) ** 2) for row in cluster)
             cost = (nearest + 115) / (1 + .68 * (yield_units - 1))
-            cost += center_weight * center_distance * (
+            cost += .44 * center_weight * center_distance * (
                 .65 + center_distance / max(1, min(center)))
             if exploration:
                 cost *= 1 - .30 * max(exploration[row[1]] for row in cluster)
@@ -1104,7 +1129,8 @@ class AutopilotPlanner:
                 # Price a short local pickup by its incremental trip, even
                 # when the ship is already well outside the centre.
                 local = 1 / (1 + (math.dist(pos, point) / 345) ** 3)
-                if margin + bonus * 400 + local * (900 + 2200 * maturity) < 0:
+                local += .08 * min(4, neighbours) * (.4 + .6 * maturity)
+                if margin + bonus * 400 + local * (1300 + 3000 * maturity) < 0:
                     continue
                 exploration[uid] = bonus
                 # The cluster already pays for the return. Within it, prefer
@@ -1113,7 +1139,7 @@ class AutopilotPlanner:
                 cost = distance + .28 * weight * math.dist(center, point)
                 if self.loot_heading and distance > CHEST_PICKUP_RADIUS:
                     dot = sum((p - x) * h for p, x, h in zip(point, pos, self.loot_heading))
-                    cost += 235 * max(0., -dot / distance)
+                    cost += 130 * max(0., -dot / distance)
                 useful.append((cost, uid, point))
             if useful:
                 selected = self._select_chest_cluster(
@@ -1232,6 +1258,7 @@ class AutopilotPlanner:
                 pending['target'] == command.target):
             pending['deadline'] = write_mono + command.response_timeout
             pending['sent_at'] = write_mono
+            pending['written'] = True
             self.passage.sent(pending['origin'], goal, write_mono)
             # Draw once per actual write. A pickup or course change can
             # preempt an optional refresh once the current turn is confirmed.
@@ -1249,7 +1276,10 @@ class AutopilotPlanner:
         self.move_reason = ''
         self.move_target = None
         self.patrol_goal = None
+        self.crossing = None
         self.passage.restart()
+        self.failed_markers.clear()
+        self.suspect_markers = ()
         self.manual_quiet_until = max(
             self.manual_quiet_until, now + MANUAL_MOVE_QUIET)
 
@@ -1294,8 +1324,23 @@ class AutopilotPlanner:
         if (confirmation is not None and
                 confirmation['seq'] > pending['confirmation_seq']):
             if math.dist(confirmation['destination'], pending['goal']) <= 40:
+                # A successful alternative distinguishes a blocked approach
+                # from a total outage. Never learn from a timeout alone.
+                if world.ballad_chart_active():
+                    for stamp, point in self.suspect_markers:
+                        if now - stamp <= 5 and math.dist(confirmation['destination'], point) > 90:
+                            world.chart.rejected(point)
+                self.suspect_markers = ()
+                self.failed_markers.clear()
                 sent_at = pending.get('sent_at')
                 if sent_at is not None and confirmation['began'] >= sent_at:
+                    if (pending.get('written') and world.move and
+                            world.move[1] == confirmation['began']):
+                        points, began, duration = world.move
+                        self.turn_clock.observe(confirmation['seq'], points, sent_at,
+                                                began, duration)
+                        if self.turn_clock.by_write:
+                            world.move = (points, sent_at, duration)
                     self.move_response_ms.append(
                         (confirmation['began'] - sent_at) * 1000.0)
                 self.pending_move = None
@@ -1319,6 +1364,8 @@ class AutopilotPlanner:
                 self.manual_movement(confirmation['began'])
             return
         if now >= pending['deadline']:
+            if pending.get('written'):
+                self.failed_markers.append((now, pending['origin'], pending['goal']))
             # There is no matching 1015 acknowledgement.  Invalidate the
             # route and choose it again from current authoritative geometry.
             self._remember_pending_move(now)
@@ -1330,6 +1377,33 @@ class AutopilotPlanner:
             # same rejected phase.  This short non-periodic delay guarantees
             # another phase even before enough samples exist for calibration.
             self.next_steer_at = now + self.rng.uniform(.025, .11)
+
+    def _crossing_pickup(self, world, pos, now):
+        """Keep moving through a live disk. No delay on removal or on shots."""
+        uid = self.move_target
+        if self.move_reason != 'chest' or uid not in world.chests:
+            self.crossing = None
+            return False
+        pickup = world.chests[uid][:2]
+        gap = math.dist(pos, pickup)
+        finished = world.move and now >= world.move[1] + world.move[2] / 1000. + .15
+        if not self.crossing or self.crossing[0] != uid:
+            self.crossing = None
+            if gap <= CHEST_PICKUP_RADIUS:
+                self.crossing = (uid, now + MOVE_PHASE_SECONDS + .035)
+        if self.crossing and now < self.crossing[1]:
+            # With a write-timed turn, wait until we actually pass the
+            # pickup, not just its near edge. Shots remain independent.
+            if not world.move or self._segment_progress(pickup, pos, self.move_goal) > 0:
+                return True
+        if self.crossing or finished:
+            # Crossing is an estimate, never proof of collection. Allow
+            # a later cleanup, without instantly reversing on late removals.
+            self.deferred_chests[uid] = now + CHEST_DEFER_SECONDS
+            self.crossing = None
+            self.move_goal = self.move_target = None
+            self.move_reason = ''
+        return False
 
     def decide(self, world, now):
         self.stall_event = None
@@ -1350,6 +1424,8 @@ class AutopilotPlanner:
         if pos is None:
             return ()
         self._observe_pending_move(world, now)
+        if self.turn_clock.by_write:
+            pos = world.position(now) or pos
         if world.reward_available:
             self.target = None
             self.pending_move = None
@@ -1402,6 +1478,11 @@ class AutopilotPlanner:
             self.loot_heading = None
         if (self.pending_move is None and now >= self.manual_quiet_until and
                 self.passage.stalled(pos, now)):
+            rejected = [(t, q) for t, origin, q in self.failed_markers
+                        if now - t < 1.6 and math.dist(origin, pos) <= 24
+                        and math.dist(q, self.passage.goal) < 225]
+            self.suspect_markers = tuple(rejected) if len(rejected) >= 2 else ()
+            self.failed_markers.clear()
             self.stall_event = dict(
                 wave=world.wave, position=tuple(map(round, pos)),
                 marker=self.passage.goal, reason=self.route_reason,
@@ -1499,17 +1580,8 @@ class AutopilotPlanner:
             elif distance > self.attack_range and now >= ready:
                 approach = self._attack_approach(world, pos, uid, npc, now)
 
-        # A pickup may still be visible as we cross it. Do not reverse
-        # for the same object while waiting for the removal.
-        if self.move_reason == 'chest' and self.move_target in world.chests:
-            pickup = world.chests[self.move_target][:2]
-            finished = (world.move is not None and
-                        now >= world.move[1] + world.move[2] / 1000.0 + .15)
-            if finished or math.dist(pos, pickup) <= CHEST_PICKUP_RADIUS:
-                self.deferred_chests[self.move_target] = now + CHEST_DEFER_SECONDS
-                self.move_goal = None
-                self.move_reason = ''
-                self.move_target = None
+        if self._crossing_pickup(world, pos, now):
+            return tuple(commands)
         self.deferred_chests = {
             uid: expires for uid, expires in self.deferred_chests.items()
             if uid in world.chests and expires > now}

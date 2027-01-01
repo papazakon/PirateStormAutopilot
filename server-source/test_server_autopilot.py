@@ -154,38 +154,90 @@ class PlannerTests(unittest.TestCase):
             7, 1000, 1000, 2450, 2400, False, 0.0)
         return world
 
-    def test_southwest_overrun_stays_on_water_and_keeps_pickup_disk(self):
-        from ballad_tactics import island_marker
-        for origin, target in (((1228, 3588), (1326, 3741)),
-                               ((1876, 3534), (1678, 3716))):
+    def test_learned_overruns_keep_pickup_and_variation(self):
+        for origin, target, failed in (((1228, 3588), (1326, 3741), (1450, 3930)),
+                                        ((1876, 3534), (1678, 3716), (1527, 3914))):
             world = self.world()
             world.wave = 8
             world.npcs.clear()
             world.position_value = origin
             world.chests = {20: (*target, 0.)}
+            world.chart.water(target)
+            for x in range(-150, 151, 60):
+                for y in range(-120, 121, 60):
+                    world.chart.rejected((failed[0]+x, failed[1]+y))
             markers = set()
-            for seed in range(100):
+            for seed in range(50):
                 planner = AutopilotPlanner(settings(), random.Random(seed))
                 move, = planner.decide(world, 0.)
                 end = struct.unpack('>hh', move.messages[0][1])
                 markers.add(end)
                 self.assertEqual((move.reason, move.target), ('chest', 20))
-                self.assertFalse(island_marker(end, world.map_size))
+                self.assertFalse(world.chart.risky(end))
                 self.assertLessEqual(planner._segment_distance(target, origin, end), 36)
             self.assertGreater(len(markers), 5)
 
-    def test_island_trim_preserves_all_disks_and_only_applies_to_ballad_size(self):
-        from ballad_tactics import island_marker
+    def test_chart_trim_preserves_disks_and_only_applies_to_ballad_size(self):
         world = self.world()
         pos, end = (1300, 3200), (1320, 4210)
         world.chests = {5: (1310, 3550, 0.), 6: (1320, 3740, 0.)}
         planner = AutopilotPlanner(settings())
+        self.assertEqual(planner._water_marker(world, pos, end, 'chest', 6), end)
+        world.chart.rejected(end)
         adjusted = planner._water_marker(world, pos, end, 'chest', 6)
-        self.assertFalse(island_marker(adjusted, world.map_size))
+        self.assertFalse(world.chart.risky(adjusted))
         for pt in world.chests.values():
             self.assertLessEqual(planner._segment_distance(pt[:2], pos, adjusted), 36)
         world.map_size = (5000, 5000)
         self.assertEqual(planner._water_marker(world, pos, end, 'chest', 6), end)
+
+    def test_clock_learns_motion_from_confirmed_start_and_can_switch_back(self):
+        from ballad_tactics import TurnClock
+        clock = TurnClock()
+        x = 0
+        for seq in range(1, 21):
+            t = seq * .5
+            sent = t - (.2 if seq % 2 else .05)
+            if seq > 1:
+                x += round(400 * (sent - prev)) if seq <= 6 else 200
+            clock.observe(seq, [(x,0),(x+400,0)], sent, t, 1000)
+            prev = sent
+            if seq == 6:
+                self.assertTrue(clock.by_write)
+        self.assertFalse(clock.by_write)
+
+    def test_chest_entry_is_not_removal_and_shots_continue(self):
+        world = self.world()
+        world.npcs.clear()
+        world.chests[20] = (2600, 2400, 0.)
+        planner = AutopilotPlanner(settings(), random.Random(7))
+        first, = planner.decide(world, 0.)
+        planner.mark_dispatched(first, 0.)
+        goal = confirm_move(world, first, .04)
+        planner.decide(world, .04)
+        world.move = ([(2565,2400),goal], .4, 850)
+        world.apply(1012, object_body(7, x=2500, y=2400), .4)
+        shot, = planner.decide(world, .4)
+        self.assertEqual(shot.kind, 'attack')
+        self.assertNotIn(20, planner.deferred_chests)
+        world.chests = {21: (2750,2550,.43)}
+        turn, = planner.decide(world, .43)
+        self.assertEqual(turn.target, 21)
+
+    def test_visible_chest_corrects_failed_destination_even_before_first_move(self):
+        world = self.world()
+        world.chart.rejected((1200, 1500))
+        world.chart.rejected((1380, 1500))
+        self.assertTrue(world.chart.risky((1290,1500)))
+        self.assertFalse(world.chart.risky((1290,1700)))
+        world.apply(1066, struct.pack('>IBhh', 40, 1, 1290, 1500), 0.)
+        self.assertFalse(world.chart.risky((1290,1500)))
+        world.apply(1066, struct.pack('>IBhh', 41, 1, 1201, 1500), .1)
+        self.assertFalse(world.chart.risky((1200,1500)))
+        world.chart.rejected((1200,1500))
+        self.assertFalse(world.chart.risky((1200,1500)))
+        world.reset(13, (4800,4800), 1)
+        self.assertTrue(world.chart.risky((1380,1500)))
 
     def test_confirmed_short_sweep_survives_distant_monster_arrival(self):
         world = self.world()
@@ -262,11 +314,13 @@ class PlannerTests(unittest.TestCase):
             move, = planner.decide(world, t)
             planner.mark_dispatched(move, t)
             planner.decide(world, t + .44)
+        self.assertFalse(world.chart.red)
         side, = planner.decide(world, 1.12)
         self.assertEqual(side.reason, 'bypass')
         planner.mark_dispatched(side, 1.12)
         confirm_move(world, side, 1.2, 600)
         planner.decide(world, 1.2)
+        self.assertTrue(world.chart.red)
         resumed, = planner.decide(world, 1.83)
         self.assertEqual((resumed.reason, resumed.target), ('chest', 20))
 
@@ -1211,6 +1265,33 @@ class PlannerTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_chart_survives_reopen_and_never_overwrites_a_broken_file(self):
+        import tempfile
+        from pathlib import Path
+        from ballad_chart import maintain_chart, load_chart
+        errors = []
+        def report(name, **kwargs):
+            errors.append(name)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'chart.json'
+            world = AutopilotWorld(5)
+            world.chart.water((100, 160))
+            world.chart.rejected((1280, 1700))
+            stopped = asyncio.Event()
+            stopped.set()
+            await maintain_chart(world, path, stopped, report)
+            self.assertEqual(errors, [])
+            self.assertTrue(load_chart(path).risky((1280, 1700)))
+            second = AutopilotWorld(5)
+            second.chart.water((1280, 1700))
+            await maintain_chart(second, path, stopped, report)
+            self.assertFalse(load_chart(path).risky((1280, 1700)))
+            self.assertEqual(len(load_chart(path).green), 2)
+            path.write_bytes(b'{')
+            await maintain_chart(second, path, stopped, report)
+            self.assertEqual(errors, ['ballad_chart_load_failed'])
+            self.assertEqual(path.read_bytes(), b'{')
+
     async def test_runtime_uses_gateway_surface_and_stops_cleanly(self):
         sent = []
 

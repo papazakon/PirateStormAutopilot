@@ -6,12 +6,18 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.42` is `2027.01.01.41`.
+The release baseline for `2027.01.01.43` is `2027.01.01.42`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Snowy Ballad keeps per-owner destination evidence in `ballad_chart.py`.
+  The planner owns steering and pickup decisions. `TurnClock` compares
+  motion against confirmed leg origins in `ballad_tactics.py`. The client
+  displays observed cells from existing status snapshots. Do not introduce
+  fixed island boundaries or infer a pickup from a predicted entry alone.
 
 - A held or queued key belongs to a group row. Preserve row identity on
   save and drag. Resolve its current index on the UI thread. A successful

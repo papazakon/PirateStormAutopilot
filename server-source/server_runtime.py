@@ -9,10 +9,12 @@ import time
 from pathlib import Path
 
 if __package__:
+    from .ballad_chart import maintain_chart
     from .repair_distance import RepairDistance, timings
     from .server_autopilot import (AutopilotPlanner, AutopilotWorld,
                                    validate_autopilot_config)
 else:
+    from ballad_chart import maintain_chart
     from repair_distance import RepairDistance, timings
     from server_autopilot import (AutopilotPlanner, AutopilotWorld,
                                   validate_autopilot_config)
@@ -83,6 +85,12 @@ class ServerAutomation:
         self.repair_changed = asyncio.Event()
         self.autopilot_world = AutopilotWorld(session.uid)
         self.autopilot = AutopilotPlanner()
+        self._chart_closing = asyncio.Event()
+        self._chart_task = None
+        if state_dir is not None and type(session.uid) is int and session.uid > 0:
+            self._chart_task = asyncio.create_task(maintain_chart(
+                self.autopilot_world, state_dir / f'ballad-{session.uid}.json',
+                self._chart_closing, session.relay.warning))
         self.autopilot_changed = asyncio.Event()
         self.repair_task = asyncio.create_task(self._repair_loop())
         self.autopilot_task = asyncio.create_task(self._autopilot_loop())
@@ -363,6 +371,8 @@ class ServerAutomation:
                 'autopilot_generation': self.autopilot_world.generation,
                 'autopilot_npcs': len(self.autopilot_world.npcs),
                 'autopilot_chests': len(self.autopilot_world.chests),
+                'ballad_points': (self.autopilot_world.chart.display()
+                                  if self.autopilot_world.ballad_chart_active() else None),
                 'autopilot_reward_available': bool(
                     self.autopilot_world.reward_available),
             }
@@ -543,10 +553,13 @@ class ServerAutomation:
             future.cancel()
         self.repair_task.cancel()
         self.autopilot_task.cancel()
+        self._chart_closing.set()
 
     async def wait_closed(self):
         await asyncio.gather(self.repair_task, self.autopilot_task,
                              return_exceptions=True)
+        if self._chart_task is not None:
+            await self._chart_task
         await asyncio.to_thread(self.groups.join_workers)
         # A cancelled thread-safe future can complete before the loop task's
         # finally block. Wait for that cleanup before exposing another owner.
