@@ -80,7 +80,7 @@ def update_world(session, records, now):
     repair = getattr(session.automation, 'repair', None)
     distance = getattr(repair, 'distance_policy', None)
     for kind, data in records:
-        apply_map_record(session, kind, data)
+        apply_map_record(session, kind, data, now=now)
         if distance is not None and kind in (1010, 1012, 1014, 1015, 1107, 1271):
             distance.movement(session.uid, kind, data, now)
         if kind in (1107, 1271):

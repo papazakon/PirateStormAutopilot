@@ -82,6 +82,7 @@ _FORMATS = {
     'ibi': (1173,),
     'ibl': (1185, 1445, 1550, 1551, 1553,),
     'lli': (1186,),
+    'mi': (1187,),  # BonusMapRandomRewardsMessage: nested reward and price
     'bbb': (1191, 1519, 1528, 1588, 1603,),
     'sbsbl': (1199,),
     'bbbl': (1200, 1313, 1604,),

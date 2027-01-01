@@ -6,9 +6,9 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The published baseline is `2026.12.31.35`. The current source candidate is
-`2027.01.01.36`; `.31` was never published. A candidate is not a release until
-the frozen EXE, `.34 -> .35` transition, commit-pinned manifest and deployed
+The release baseline for `2027.01.01.37` is `2027.01.01.36`.
+Version `.31` was never published. A candidate is not a release until
+the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
@@ -34,10 +34,10 @@ Implemented in the current source:
   legs and bounded route variation. Missing movement confirmation changes the
   retry phase instead of repeating forever on one rejected slot;
 - Snowy Ballad exposes two live-synchronized route strategies. `fast_center`
-  uses a dynamic soft centre preference for both targets and loot, waits for
-  most NPCs to enter the productive drop area and forces the final three.
-  `loot_map` follows a stable open route through chest clusters across the map
-  while combat remains the higher-priority independent command stream;
+  accounts for the return journey and arrivals from opposite corners.
+  A partial wave does not trigger an immediate chase to the edge.
+  `loot_map` follows an open route through chest clusters across the map.
+  Neither strategy holds the last reachable enemy for loot.
 - both strategies use the observed 36-unit pickup radius, keep an accepted
   useful leg until its end, insert newly discovered chests into future route
   positions and defer a missed lone chest before considering a reversal;

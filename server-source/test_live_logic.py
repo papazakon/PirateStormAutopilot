@@ -74,6 +74,39 @@ class LiveLogic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.map_size, (4800, 4800))
         self.assertEqual(self.s.bonus_wave, 7)
 
+    def test_wave_before_map_header_is_adopted_only_on_fresh_entry(self):
+        body = struct.pack('>hBhhH', 13, 1, 4800, 4800, 0)
+        first = struct.pack('>BH', 1, 0)
+        for delay, expected in ((0, 1), (.204, 1), (12, 0)):
+            self.s.map_id = 31
+            update_world(self.s, [(1197, first)], 10)
+            update_world(self.s, [(1010, body)], 10 + delay)
+            self.assertEqual(self.s.bonus_wave, expected)
+
+    def test_enable_on_loaded_ballad_uses_position_without_manual_move(self):
+        def incoming(kind, data, at):
+            update_world(self.s, [(kind, data)], at)
+            self.a.observe('in', kind, data, 'server')
+
+        self.s.map_id = 31
+        incoming(1197, struct.pack('>BH', 1, 0), 10)
+        incoming(1010, struct.pack('>hBhhH', 13, 1, 4800, 4800, 0), 10.204)
+        incoming(1077, struct.pack('>Ihh', self.s.uid, 469, 4149), 10.454)
+        world = self.a.autopilot_world
+        self.assertEqual((world.map_id, world.wave), (13, 1))
+        self.assertFalse(self.a.status()['autopilot_active'])
+        planner = self.a.autopilot
+        planner.configure({'enabled': True, 'mode': 'bonus_fast',
+                           'map_ready_ms': [1500, 1500], 'idle_chance_percent': 0})
+        self.assertTrue(self.a.status()['autopilot_active'])
+        self.assertEqual(planner.decide(world, 20), ())
+        self.assertEqual(planner.decide(world, 21.49), ())
+        self.assertEqual([cmd.kind for cmd in planner.decide(world, 21.5)], ['move'])
+        incoming(1186, b'', 22)
+        self.assertTrue(self.a.status()['autopilot_reward_available'])
+        self.assertEqual(planner.decide(world, 22), ())
+        self.assertEqual(self.s.up_writer.sent, [])
+
     def test_invalid_map_and_wave_are_ignored(self):
         self.assertIsNone(map_snapshot(
             1010, struct.pack('>hBhhH', 13, 1, 100, 4800, 0)))
