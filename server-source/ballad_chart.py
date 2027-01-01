@@ -14,11 +14,16 @@ from pathlib import Path
 
 class BalladChart:
     CELL = 24
-    LIMITS = (4096, 512)
+    # The whole grid is finite. Keep the legacy status window for .43.
+    SIDE = 4800 // CELL
+    LIMITS = (SIDE * SIDE, 512)
+    WINDOW = 4096
 
     def __init__(self):
         self.green = {}
         self.red = {}
+        self._mask = bytearray(self.SIDE * self.SIDE // 8)
+        self._history = None
         self.version = 0
         self._display = None
 
@@ -34,6 +39,10 @@ class BalladChart:
         key = self._cell(p)
         if samples.get(key) == p:
             return
+        if samples is self.green and key not in samples:
+            index = key[1] * self.SIDE + key[0]
+            self._mask[index // 8] |= 1 << (index % 8)
+            self._history = None
         samples.pop(key, None)
         samples[key] = p
         if len(samples) > limit:
@@ -54,8 +63,15 @@ class BalladChart:
         self._add(self.green, p, self.LIMITS[0])
 
     def rejected(self, p):
-        if self.valid(p) and not any(math.dist(q, p) <= 38 for q in self.green.values()):
-            self._add(self.red, tuple(p), self.LIMITS[1])
+        if not self.valid(p):
+            return
+        x, y = self._cell(p)
+        for i in range(x-2, x+3):
+            for j in range(y-2, y+3):
+                g = self.green.get((i, j))
+                if g and math.dist(g, p) <= 38:
+                    return
+        self._add(self.red, tuple(p), self.LIMITS[1])
 
     def risky(self, p):
         if not self.red:
@@ -96,8 +112,18 @@ class BalladChart:
         if self._display is None:
             def encode(samples):
                 return base64.b64encode(bytes(c for cell in samples for c in cell)).decode('ascii')
-            self._display = (self.version, encode(self.green), encode(self.red))
+            from itertools import islice
+            recent = islice(reversed(self.green), self.WINDOW)
+            self._display = (self.version, encode(recent), encode(self.red))
         return self._display
+
+    def history(self):
+        # One bit per cell, never a growing list in the status response.
+        if len(self.green) <= self.WINDOW:
+            return None
+        if self._history is None:
+            self._history = base64.b64encode(self._mask).decode('ascii')
+        return self._history
 
     def snapshot(self):
         return dict(version=1, green=list(self.green.values()), red=list(self.red.values()))
@@ -118,7 +144,7 @@ class BalladChart:
 def read_chart(path):
     if not path.exists():
         return None
-    if path.stat().st_size > 128000:
+    if path.stat().st_size > 650000:
         raise ValueError('oversized chart')
     return json.loads(path.read_text(encoding='utf-8'))
 

@@ -371,6 +371,8 @@ class ServerAutomation:
                 'autopilot_generation': self.autopilot_world.generation,
                 'autopilot_npcs': len(self.autopilot_world.npcs),
                 'autopilot_chests': len(self.autopilot_world.chests),
+                'ballad_history': (self.autopilot_world.chart.history()
+                                   if self.autopilot_world.ballad_chart_active() else None),
                 'ballad_points': (self.autopilot_world.chart.display()
                                   if self.autopilot_world.ballad_chart_active() else None),
                 'autopilot_reward_available': bool(

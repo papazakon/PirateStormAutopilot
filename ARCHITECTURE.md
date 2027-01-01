@@ -6,12 +6,20 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.43` is `2027.01.01.42`.
+The release baseline for `2027.01.01.44` is `2027.01.01.43`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- The chart status retains the 4096-cell window for .43. Larger charts add
+  a 200 x 200 bitmap for .44. The UI caches its water layer and moves the
+  ship marker independently. Keep the recent cells as a fallback if the
+  bitmap is missing or malformed. Never ship per-player chart data.
+- Group insertion and removal must persist before changing active switches
+  or submitting a new layout. A release must never target a replacement
+  row at the original index.
 
 - Snowy Ballad keeps per-owner destination evidence in `ballad_chart.py`.
   The planner owns steering and pickup decisions. `TurnClock` compares

@@ -1265,6 +1265,27 @@ class PlannerTests(unittest.TestCase):
 
 
 class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_entire_grid_survives_atlas_save_and_legacy_window(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+        from ballad_chart import BalladChart, load_chart, write_chart
+        chart = BalladChart()
+        for x in range(200):
+            for y in range(200):
+                chart.water((24*x + 12, 24*y + 12))
+        self.assertEqual(len(chart.green), 40000)
+        self.assertEqual(base64.b64decode(chart.history()), bytes([255]) * 5000)
+        self.assertEqual(len(base64.b64decode(chart.display()[1])), 8192)
+        chart.rejected((12, 12))
+        self.assertFalse(chart.red)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'chart.json'
+            write_chart(path, chart.snapshot())
+            restored = load_chart(path)
+            self.assertEqual(restored.green, chart.green)
+            self.assertEqual(restored.history(), chart.history())
+
     async def test_chart_survives_reopen_and_never_overwrites_a_broken_file(self):
         import tempfile
         from pathlib import Path
