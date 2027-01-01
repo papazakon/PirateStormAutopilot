@@ -313,8 +313,9 @@ class PlannerTests(unittest.TestCase):
         goal = struct.unpack('>hh', returned.messages[0][1])
         self.assertLessEqual(math.dist(goal, (2400, 2400)), 400)
 
-    def test_loot_mode_takes_pickup_on_way_to_last_enemy(self):
+    def test_legacy_profile_takes_pickup_on_way_to_last_enemy(self):
         world = self.world()
+        world.wave = 4
         world.npcs[7].x = 3900
         world.chests[50] = (2500, 2400, 0.0)
         planner = AutopilotPlanner(
@@ -329,7 +330,7 @@ class PlannerTests(unittest.TestCase):
         planner.move_target = None
         planner.next_steer_at = 0.0
         world.chests.clear()
-        resumed = planner.decide(world, .1)
+        resumed = planner.decide(world, 1.6)
         self.assertTrue(any(row.kind == 'move' and
                             row.reason == 'attack_range' for row in resumed))
 
@@ -432,7 +433,7 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse(planner.decide(world, .04))
         self.assertTrue(planner.decide(world, .27))
 
-    def test_four_hz_after_calibration_in_both_modes(self):
+    def test_optional_click_rate_and_phase_spread_for_old_profiles(self):
         for mode in ('fast_center', 'loot_map'):
             for rtt in (.003, .010, .025, .060):
                 world = self.world()
@@ -452,9 +453,10 @@ class PlannerTests(unittest.TestCase):
                         sends.append(now)
                         turn = math.ceil((now + rtt/2 - .117) * 4) / 4 + .117
                         pending = (turn + rtt/2, cmd)
-                self.assertGreaterEqual(len(sends), 46)
-                self.assertTrue(all(.21 - 1e-6 <= b-a <= .29 + 1e-6
-                                    for a,b in zip(sends[12:], sends[13:])))
+                self.assertLessEqual(1.7, len(sends) / 12)
+                self.assertLessEqual(len(sends) / 12, 2.5)
+                self.assertTrue(all(b-a >= .21 - 1e-6 for a,b in zip(sends,sends[1:])))
+                self.assertGreaterEqual(len({int(t % .25 / .05) for t in sends}), 4)
 
     def test_phase_refresh_uses_send_time_even_if_ack_is_late(self):
         world = self.world()
@@ -466,7 +468,60 @@ class PlannerTests(unittest.TestCase):
         confirm_move(world, move, .09)
         planner.decide(world, .09)
         self.assertFalse(planner.decide(world, .18))
-        self.assertTrue(planner.decide(world, .25))
+        self.assertFalse(planner.decide(world, .25))
+        self.assertTrue(planner.decide(world, planner.refresh_at + .01))
+
+    def test_recorded_eastern_cluster_is_reachable_late_not_a_fixed_circle(self):
+        points = [(3904,2063),(3938,2474),(3921,2330),(3978,2402),
+                  (3941,2185),(4073,2146),(4028,2265),(4285,2336)]
+        for wave in range(1,10):
+            world = self.world()
+            world.npcs.clear()
+            world.wave = wave
+            world.position_value = (3042,2206)
+            world.chests = {j:(x,y,0) for j,(x,y) in enumerate(points,20)}
+            planner = AutopilotPlanner(settings(), random.Random(12))
+            move, = planner.decide(world, 0)
+            if wave == 1:
+                self.assertEqual(move.reason, 'patrol')
+            elif wave >= 8:
+                self.assertEqual(move.reason, 'chest')
+                self.assertGreater(planner.route_goal[0],3800)
+
+    def test_pickup_turn_preempts_random_click_and_charges_the_budget(self):
+        world = self.world()
+        world.npcs.clear()
+        world.chests[10] = (2600,2400,0.)
+        planner = AutopilotPlanner(settings(), random.Random(13))
+        first, = planner.decide(world,0)
+        planner.mark_dispatched(first,0)
+        confirm_move(world, first, .04)
+        planner.decide(world,.04)
+        self.assertGreater(planner.refresh_at,.25)
+        world.chests = {11:(2580,2700,.24)}
+        turn, = planner.decide(world,.25)
+        self.assertEqual((turn.reason,turn.target),('chest',11))
+        planner.mark_dispatched(turn,.25)
+        self.assertGreater(planner.refresh_at,.75)
+
+    def test_predicted_turn_uses_next_tick_not_next_click_deadline(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings())
+        world.move_phase_samples.extend([.100]*8)
+        planner.move_response_ms.extend([10.]*4)
+        self.assertAlmostEqual(planner._turn_at(world,1.05),1.10)
+        self.assertAlmostEqual(planner._turn_at(world,1.099),1.35)
+        self.assertTrue(planner._movement_phase_ready(world,1.18))
+
+    def test_incoming_ship_can_close_but_last_targets_never_wait(self):
+        world = self.world()
+        for uid in range(8,12):
+            world.apply(1012, object_body(uid,x=4500,y=4500),0)
+        world.apply(1015,move_body(7,[(3110,2400),(2400,2400)],3000),10)
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        self.assertFalse(any(c.kind == 'attack' for c in planner.decide(world,10)))
+        world.npcs = {7:world.npcs[7]}
+        self.assertTrue(any(c.kind == 'attack' for c in planner.decide(world,10.05)))
 
     def test_fast_chest_utility_expands_smoothly_with_progress(self):
         world = self.world()
@@ -639,6 +694,7 @@ class PlannerTests(unittest.TestCase):
 
     def test_confirmed_chest_pass_varies_marker_without_losing_pickup(self):
         world = self.world()
+        world.wave = 9
         world.npcs.clear()
         world.chests[9] = (3600, 2400, 0.0)
         planner = AutopilotPlanner(
@@ -747,7 +803,7 @@ class PlannerTests(unittest.TestCase):
         planner.decide(world, 1.05)
         world.npcs.clear()
         self.assertTrue(any(c.reason == 'search' for c in planner.decide(world, 1.25)))
-        self.assertIsNone(planner._search_loot(world, (2400,2400), 91, 'loot_map'))
+        self.assertIsNone(planner._search_loot(world, (2400,2400), 271))
         self.assertFalse(world.unseen_loot)
 
     def test_loot_route_finishes_corner_cluster_before_new_center_chest(self):

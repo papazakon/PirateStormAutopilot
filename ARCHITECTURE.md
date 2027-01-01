@@ -6,7 +6,7 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.37` is `2027.01.01.36`.
+The release baseline for `2027.01.01.38` is `2027.01.01.37`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
@@ -33,12 +33,11 @@ Implemented in the current source:
 - Snowy movement uses observed 250 ms movement phases, short central steering
   legs and bounded route variation. Missing movement confirmation changes the
   retry phase instead of repeating forever on one rejected slot;
-- Snowy Ballad exposes two live-synchronized route strategies. `fast_center`
-  accounts for the return journey and arrivals from opposite corners.
-  A partial wave does not trigger an immediate chase to the edge.
-  `loot_map` follows an open route through chest clusters across the map.
-  Neither strategy holds the last reachable enemy for loot.
-- both strategies use the observed 36-unit pickup radius, keep an accepted
+- Snowy Ballad has one adaptive policy. Old `loot_map` profiles normalize to
+  the compatible `fast_center` key. The server predicts turn position from
+  the observed phase. Necessary turns take priority over optional refreshes.
+  The cost of returning to center falls as the map and wave progress.
+- Route decisions use the observed 36-unit pickup radius, keep an accepted
   useful leg until its end, insert newly discovered chests into future route
   positions and defer a missed lone chest before considering a reversal;
 - the decoded bonus-result record stops VPS actions and transfers reward-dialog

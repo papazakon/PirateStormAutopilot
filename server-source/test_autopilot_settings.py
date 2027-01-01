@@ -51,7 +51,7 @@ class AutopilotSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_autopilot_settings({'bonus_strategy': 'unknown'})
 
-    def test_both_bonus_strategies_are_valid(self):
+    def test_old_bonus_strategies_migrate_to_one_policy(self):
         self.assertEqual(
             normalize_autopilot_settings(
                 {'bonus_strategy': 'fast_center'})['bonus_strategy'],
@@ -59,7 +59,7 @@ class AutopilotSettingsTests(unittest.TestCase):
         self.assertEqual(
             normalize_autopilot_settings(
                 {'bonus_strategy': 'loot_map'})['bonus_strategy'],
-            'loot_map')
+            'fast_center')
 
     def test_default_factory_does_not_share_mutable_ranges(self):
         value = default_autopilot_settings()

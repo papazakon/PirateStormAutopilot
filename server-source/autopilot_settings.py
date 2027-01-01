@@ -10,9 +10,7 @@ from copy import deepcopy
 
 DEFAULT_AUTOPILOT_SETTINGS = {
     'schema': 1,
-    # Snowy Ballad route policy.  ``fast_center`` keeps combat and loot near
-    # the centre so waves finish quickly.  ``loot_map`` follows productive
-    # chest clusters across the map while combat continues in parallel.
+    # Keep the existing wire key for old clients. One adaptive policy.
     'bonus_strategy': 'fast_center',
     # Existing Snowy Ballad timings from the verified client.
     'map_ready_ms': [1000, 1500],
@@ -86,7 +84,7 @@ def normalize_autopilot_settings(value=None):
         'bonus_strategy', DEFAULT_AUTOPILOT_SETTINGS['bonus_strategy'])
     if strategy not in AUTOPILOT_BONUS_STRATEGIES:
         raise ValueError('invalid autopilot setting: bonus_strategy')
-    result['bonus_strategy'] = strategy
+    result['bonus_strategy'] = 'fast_center'
     for name, (low, high) in _RANGES.items():
         raw = value.get(name, DEFAULT_AUTOPILOT_SETTINGS[name])
         # Migrate only the exact defaults used by the previous published
@@ -110,6 +108,13 @@ def normalize_autopilot_settings(value=None):
                   DEFAULT_AUTOPILOT_SETTINGS['global_loot_wave']),
         1, 100, 'global_loot_wave')
     return result
+
+
+def ballad_progress(wave, alive, peak, final_wave=9):
+    """Smooth map maturity and clearance of the current wave, both in [0,1]."""
+    t = min(1., max(0., ((wave or 1) - 1) / max(1, final_wave - 1)))
+    cleared = 1 - min(1., alive / peak) if peak else 0.
+    return t*t*(3 - 2*t), cleared*cleared*(3 - 2*cleared)
 
 
 def default_autopilot_settings():
