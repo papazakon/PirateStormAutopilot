@@ -22,7 +22,7 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     # New bounded movement policy.  An idle pause is considered only when
     # neither a live target nor a collectible chest needs attention.
     'idle_ms': [350, 1200],
-    'idle_chance_percent': 10,
+    'idle_chance_percent': 5,
     # Typical patrol spread around the map centre.  It biases idle movement;
     # it is not a hard boundary for targets or chests.
     'patrol_radius': [420, 1050],
@@ -88,12 +88,20 @@ def normalize_autopilot_settings(value=None):
         raise ValueError('invalid autopilot setting: bonus_strategy')
     result['bonus_strategy'] = strategy
     for name, (low, high) in _RANGES.items():
-        result[name] = _range(
-            value.get(name, DEFAULT_AUTOPILOT_SETTINGS[name]), low, high, name)
+        raw = value.get(name, DEFAULT_AUTOPILOT_SETTINGS[name])
+        # Migrate only the exact defaults used by the previous published
+        # build.  Any other pair is an explicit user choice and is preserved.
+        if (name in ('target_acquire_ms', 'target_switch_ms') and
+                raw == [600, 1000]):
+            raw = [400, 700]
+        result[name] = _range(raw, low, high, name)
+    idle_chance = value.get(
+        'idle_chance_percent',
+        DEFAULT_AUTOPILOT_SETTINGS['idle_chance_percent'])
+    if idle_chance == 10:
+        idle_chance = 5
     result['idle_chance_percent'] = _integer(
-        value.get('idle_chance_percent',
-                  DEFAULT_AUTOPILOT_SETTINGS['idle_chance_percent']),
-        0, 100, 'idle_chance_percent')
+        idle_chance, 0, 100, 'idle_chance_percent')
     result['center_radius'] = _integer(
         value.get('center_radius', DEFAULT_AUTOPILOT_SETTINGS['center_radius']),
         100, 2400, 'center_radius')

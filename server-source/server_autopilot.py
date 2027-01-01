@@ -322,6 +322,9 @@ class AutopilotPlanner:
         self.move_goal = None
         self.move_reason = ''
         self.move_target = None
+        self.route_goal = None
+        self.route_reason = ''
+        self.route_target = None
         self.pending_move = None
         self.move_response_ms = deque(maxlen=80)
         self.next_steer_at = 0.0
@@ -363,6 +366,9 @@ class AutopilotPlanner:
             self.move_goal = None
             self.move_reason = ''
             self.move_target = None
+            self.route_goal = None
+            self.route_reason = ''
+            self.route_target = None
             self._remember_pending_move(self.last_decide_at)
             self.pending_move = None
             self.patrol_goal = None
@@ -388,6 +394,9 @@ class AutopilotPlanner:
         self.move_goal = None
         self.move_reason = ''
         self.move_target = None
+        self.route_goal = None
+        self.route_reason = ''
+        self.route_target = None
         self.pending_move = None
         self.move_response_ms.clear()
         self.next_steer_at = 0.0
@@ -447,6 +456,43 @@ class AutopilotPlanner:
         blend = (ratio - .30) / .35
         return inner + (outer - inner) * blend
 
+    def _center_loot_weight(self, world, alive_count):
+        """Return a smooth centre preference, never an inside/outside rule."""
+        peak = max(1, self.wave_peak_alive)
+        alive_ratio = min(1.0, max(0.0, alive_count / peak))
+        wave_progress = min(1.0, max(
+            0.0, (world.wave - 1) / max(1, BONUS_FINAL_WAVE - 1)))
+        weight = (.86 * (1.0 - .88 * wave_progress) *
+                  (.24 + .76 * alive_ratio))
+        if world.wave >= BONUS_FINAL_WAVE - 1:
+            weight *= .12
+        return weight
+
+    def _fast_chest_probability(self, world, pos, cluster, alive_count):
+        """Score whether a loot detour is worth its completion-time cost.
+
+        This is deliberately continuous: distance from the centre never
+        switches a chest from allowed to forbidden.  Early/full waves demand
+        a short or dense route, while an empty wave and late waves make long
+        cleanup passes increasingly worthwhile.
+        """
+        if not cluster:
+            return 0.0
+        center = (world.map_size[0] / 2, world.map_size[1] / 2)
+        nearest = min(math.dist(pos, row[2]) for row in cluster)
+        center_distance = sum(
+            math.dist(center, row[2]) for row in cluster) / len(cluster)
+        peak = max(1, self.wave_peak_alive)
+        alive_ratio = min(1.0, max(0.0, alive_count / peak))
+        wave_progress = min(1.0, max(
+            0.0, (world.wave - 1) / max(1, BONUS_FINAL_WAVE - 1)))
+        freedom = .55 * (1.0 - alive_ratio) + .45 * wave_progress
+        budget = 700.0 + 5000.0 * freedom + 430.0 * (len(cluster) - 1)
+        cost = (nearest * .70 + center_distance *
+                self._center_loot_weight(world, alive_count))
+        value = max(-40.0, min(40.0, (budget - cost) / 350.0))
+        return 1.0 / (1.0 + math.exp(-value))
+
     @classmethod
     def _project_radius(cls, point, center, radius, size):
         distance = math.dist(center, point)
@@ -490,7 +536,23 @@ class AutopilotPlanner:
                            allow_edges=False, boundary_radius=None):
         """Turn one useful route into a bounded, believable route leg."""
         distance = math.dist(pos, goal)
-        if distance <= 150:
+        if reason == 'chest':
+            # The optimizer has already produced a pass beyond one or more
+            # 36-unit pickup circles.  Cutting that pass into an arbitrary
+            # 650-900 unit leg made the partial endpoint look like a missed
+            # chest and caused the planner to turn toward another object.
+            if distance <= 120:
+                waypoint = goal
+            else:
+                ux = (goal[0] - pos[0]) / distance
+                uy = (goal[1] - pos[1]) / distance
+                if self.rng.random() < .58:
+                    self.steer_sign *= -1
+                lateral = self.rng.uniform(6, 16) * self.steer_sign
+                longitudinal = self.rng.uniform(-14, 14)
+                waypoint = (goal[0] + ux * longitudinal - uy * lateral,
+                            goal[1] + uy * longitudinal + ux * lateral)
+        elif distance <= 150:
             waypoint = goal
         else:
             # Randomness is sampled here, once per command which is actually
@@ -499,12 +561,9 @@ class AutopilotPlanner:
             # next 250 ms movement phase.
             diversion = (reason == 'patrol' and distance > 320 and
                          self.rng.random() < .12)
-            if reason == 'chest':
-                step = min(distance, self.rng.uniform(650, 900))
-            else:
-                step = min(distance, self.rng.uniform(
-                    230 if diversion else 340,
-                    430 if diversion else 560))
+            step = min(distance, self.rng.uniform(
+                230 if diversion else 340,
+                430 if diversion else 560))
             ux = (goal[0] - pos[0]) / distance
             uy = (goal[1] - pos[1]) / distance
             base = (pos[0] + ux * step, pos[1] + uy * step)
@@ -516,7 +575,7 @@ class AutopilotPlanner:
             if diversion:
                 if self.rng.random() < .55:
                     self.steer_sign *= -1
-                lateral = self.rng.uniform(90, 165) * self.steer_sign
+                lateral = self.rng.uniform(90, 140) * self.steer_sign
             elif reason in ('chest', 'attack_range'):
                 lateral = 0.0
             else:
@@ -593,7 +652,8 @@ class AutopilotPlanner:
             clusters.append(cluster)
         return clusters
 
-    def _select_chest_cluster(self, pos, rows, center, strategy):
+    def _select_chest_cluster(self, pos, rows, center, strategy,
+                              center_weight=.72):
         """Select a productive cluster, not merely the nearest old chest.
 
         Cluster size reduces route cost because one straight pass can collect
@@ -609,7 +669,12 @@ class AutopilotPlanner:
             count = len(cluster)
             cost = nearest / (1.0 + .62 * (count - 1))
             if strategy == 'fast_center':
-                cost += center_distance * .72
+                # Centre preference is a score, never a geometric boundary.
+                # The caller reduces this weight both across waves and as the
+                # current wave empties.  A small bounded variation avoids a
+                # repeated mechanical route without overpowering loot value.
+                cost += center_distance * max(0.0, center_weight)
+                cost *= self.rng.uniform(.94, 1.06)
             if self.loot_heading is not None and nearest > 120:
                 target = min(cluster, key=lambda row: math.dist(pos, row[2]))[2]
                 vector = (target[0] - pos[0], target[1] - pos[1])
@@ -632,6 +697,25 @@ class AutopilotPlanner:
             total += math.dist(point, positions[uid])
             point = positions[uid]
         return total
+
+    @staticmethod
+    def _locked_cluster_prefix(route, positions):
+        """Keep the active connected chest cluster at the route front."""
+        if not route:
+            return route, 0
+        cluster = {route[0]}
+        changed = True
+        while changed:
+            changed = False
+            for uid in route:
+                if uid in cluster:
+                    continue
+                if any(math.dist(positions[uid], positions[member]) <=
+                       CHEST_CLUSTER_LINK for member in cluster):
+                    cluster.add(uid)
+                    changed = True
+        prefix = [uid for uid in route if uid in cluster]
+        return prefix + [uid for uid in route if uid not in cluster], len(prefix)
 
     def _update_loot_route(self, pos, rows):
         """Keep a stable near-shortest open route through visible chests."""
@@ -656,12 +740,29 @@ class AutopilotPlanner:
                 point = positions[uid]
             additions = []
 
+        route, locked_prefix = self._locked_cluster_prefix(route, positions)
+
+        # A newly spawned chest which belongs to the active corner/cluster is
+        # also completed before leaving that area.  Other discoveries are
+        # inserted only after the locked prefix.
+        if route and additions:
+            attached = []
+            locked = route[:locked_prefix]
+            for uid in tuple(additions):
+                if any(math.dist(positions[uid], positions[member]) <=
+                       CHEST_CLUSTER_LINK for member in locked):
+                    attached.append(uid)
+                    additions.remove(uid)
+            for uid in attached:
+                route.insert(locked_prefix, uid)
+                locked_prefix += 1
+
         # Insert newly spawned chests at the cheapest future position.  The
         # first leg is locked, so a discovery behind the ship cannot reverse
         # a route which is already being executed.
         for uid in additions:
             options = []
-            first = 1 if route else 0
+            first = locked_prefix if route else 0
             for at in range(first, len(route) + 1):
                 candidate = route[:at] + [uid] + route[at:]
                 options.append((self._route_length(pos, candidate, positions),
@@ -678,7 +779,7 @@ class AutopilotPlanner:
             while improved and passes < 2:
                 improved = False
                 passes += 1
-                for left in range(1, len(route) - 1):
+                for left in range(max(1, locked_prefix), len(route) - 1):
                     for right in range(left + 1, len(route)):
                         candidate = (route[:left] +
                                      list(reversed(route[left:right + 1])) +
@@ -752,7 +853,7 @@ class AutopilotPlanner:
 
     def _movement(self, world, pos, now, working_radius,
                   combat_active=False, strategy='fast_center',
-                  allow_excursion=False):
+                  allow_excursion=False, alive_count=0):
         size = world.map_size
         center = (size[0] / 2, size[1] / 2)
         rows = []
@@ -765,14 +866,6 @@ class AutopilotPlanner:
                        if self.deferred_chests.get(row[1], 0.0) <= now]
         if active_rows:
             rows = active_rows
-
-        inner = min(working_radius, FAST_CENTER_INNER_RADIUS)
-        if self.return_to_center:
-            if math.dist(pos, center) > inner * .85:
-                self.idle_until = 0.0
-                self.patrol_goal = center
-                return center, 'patrol', None
-            self.return_to_center = False
 
         selected = []
         if strategy == 'loot_map' and rows:
@@ -789,39 +882,19 @@ class AutopilotPlanner:
                     row for row in rows if row[1] != locked[1] and
                     math.dist(locked[2], row[2]) <= CHEST_CLUSTER_LINK)
         elif strategy == 'fast_center' and rows:
-            central = [row for row in rows
-                       if math.dist(center, row[2]) <= working_radius]
-            if central:
-                selected = self._select_chest_cluster(
-                    pos, central, center, strategy)
-                outer = self._select_chest_cluster(
-                    pos, [row for row in rows if row not in central],
-                    center, strategy)
-                if (allow_excursion and len(outer) >=
-                        max(4, len(selected) * 2 + 1) and
-                        min((math.dist(center, row[2]) for row in outer),
-                            default=float('inf')) <= working_radius * 1.9):
-                    selected = outer
-                    self.excursion_target = min(
-                        outer, key=lambda row: math.dist(pos, row[2]))[1]
-                else:
-                    self.excursion_target = None
-            else:
-                outer = self._select_chest_cluster(
-                    pos, rows, center, strategy)
-                dense = len(outer) >= 3
-                nearest_outer = min(
-                    (math.dist(center, row[2]) for row in outer),
-                    default=float('inf'))
-                # This is a soft, state-dependent excursion, not a permanent
-                # circle.  A useful nearby pile may be taken while no central
-                # kill is waiting; isolated edge chests never pull the ship
-                # away from the fast route.
-                if (allow_excursion and dense and
-                        nearest_outer <= working_radius * 1.9):
-                    selected = outer
-                    self.excursion_target = min(
-                        outer, key=lambda row: math.dist(pos, row[2]))[1]
+            # Strongest near the beginning of early waves, then continuously
+            # weakens as that wave empties and as the run advances.  The last
+            # two waves are practically full-map loot.  There is no radius or
+            # inside/outside branch, so no visible circle can emerge.
+            selected = self._select_chest_cluster(
+                pos, rows, center, strategy,
+                center_weight=self._center_loot_weight(
+                    world, alive_count))
+            probability = self._fast_chest_probability(
+                world, pos, selected, alive_count)
+            if probability < .65 and self.rng.random() >= probability:
+                selected = []
+            self.excursion_target = None
         elif strategy == 'loot_map':
             self.chest_route.clear()
             self.chest_route_signature = None
@@ -831,11 +904,6 @@ class AutopilotPlanner:
             self.patrol_goal = None
             goal, uid = self._chest_pass(pos, selected, size)
             return goal, 'chest', uid
-
-        if strategy == 'fast_center' and self.excursion_target is not None:
-            self.excursion_target = None
-            self.return_to_center = True
-            return center, 'patrol', None
 
         if now < self.idle_until:
             return None
@@ -890,10 +958,9 @@ class AutopilotPlanner:
         travel = max(0.0, distance - stop_range)
         goal = (pos[0] + (target[0] - pos[0]) * travel / distance,
                 pos[1] + (target[1] - pos[1]) * travel / distance)
-        if center_limit is not None:
-            center = (world.map_size[0] / 2, world.map_size[1] / 2)
-            goal = self._project_radius(
-                goal, center, center_limit, world.map_size)
+        # Target selection already applies the current centre preference.
+        # Projecting a chosen approach onto one exact radius created the
+        # visible circular wall reported in the live game.
         self.idle_until = 0.0
         self.patrol_goal = None
         return self._clamp(goal, world.map_size), 'attack_range', uid
@@ -1084,9 +1151,13 @@ class AutopilotPlanner:
         working_radius = (math.hypot(*world.map_size)
                           if strategy == 'loot_map'
                           else self._working_radius(world, len(alive)))
+        hold_final_for_loot = bool(
+            strategy == 'loot_map' and len(alive) == 1 and world.chests)
         finish_now = 0 < len(alive) <= 3
         eligible = {}
         for uid, npc in alive.items():
+            if hold_final_for_loot:
+                continue
             npc_position = npc.position(now)
             if (strategy == 'loot_map' or finish_now or
                     math.dist(center, npc_position) <= working_radius):
@@ -1196,13 +1267,25 @@ class AutopilotPlanner:
                 self.idle_until = 0.0
         if self.pending_move is not None or now < self.manual_quiet_until:
             return tuple(commands)
-        central_enemy = any(
-            math.dist(center, npc.position(now)) <= working_radius
-            for npc in alive.values()) if strategy == 'fast_center' else False
-        loot_movement = self._movement(
-            world, pos, now, working_radius,
-            combat_active=combat_active, strategy=strategy,
-            allow_excursion=not central_enemy)
+        accepted_route = (self._accepted_route_active(world, pos, now) and
+                          not urgent_finish)
+        if accepted_route:
+            # Refresh the same productive route on the next observed 250 ms
+            # movement phase.  Do not rerun chest selection while a useful
+            # pass is active.
+            loot_movement = (
+                self.route_goal or self.move_goal,
+                self.route_reason or self.move_reason,
+                self.route_target if self.route_reason else self.move_target)
+        else:
+            central_enemy = any(
+                math.dist(center, npc.position(now)) <= working_radius
+                for npc in alive.values()) if strategy == 'fast_center' else False
+            loot_movement = self._movement(
+                world, pos, now, working_radius,
+                combat_active=combat_active, strategy=strategy,
+                allow_excursion=not central_enemy,
+                alive_count=len(alive))
         movement = loot_movement
         if approach is not None:
             self.idle_until = 0.0
@@ -1223,25 +1306,24 @@ class AutopilotPlanner:
         if movement is None:
             return tuple(commands)
         goal, reason, target = movement
-        if (self._accepted_route_active(world, pos, now) and
-                not urgent_finish):
-            # Finish an accepted productive leg.  Recomputing the nearest
-            # chest each scheduler tick was the source of the visible
-            # back-and-forth movement in the previous build.
-            if self.move_reason == 'chest':
-                return tuple(commands)
-            if (self.move_reason == reason and self.move_target == target):
-                return tuple(commands)
+        logical_route = (
+            self.route_goal, self.route_reason, self.route_target)
+        if not accepted_route or movement != logical_route:
+            self.route_goal = goal
+            self.route_reason = reason
+            self.route_target = target
         if (now < self.next_steer_at or
                 not self._movement_phase_ready(world, now)):
             return tuple(commands)
-        allow_edges = strategy == 'loot_map'
+        # The useful goal is already center-weighted.  Clamp only to the real
+        # map, never to an artificial circle.
+        allow_edges = True
         command_goal = self._steering_waypoint(
             pos, goal, center, world.map_size, reason,
             allow_edges=allow_edges,
             boundary_radius=None if allow_edges else working_radius)
         if (command_goal != self.move_goal or reason != self.move_reason or
-                target != self.move_target):
+                target != self.move_target or accepted_route):
             commands.append(AutopilotCommand(
                 'move', ((1017, struct.pack('>hh', *command_goal)),), reason, target,
                 response_timeout=MOVE_RESPONSE_TIMEOUT))

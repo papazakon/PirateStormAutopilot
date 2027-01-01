@@ -6,8 +6,8 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The published baseline is `2026.12.31.33`. The current source candidate is
-`2026.12.31.35`; `.31` was never published. A candidate is not a release until
+The published baseline is `2026.12.31.35`. The current source candidate is
+`2027.01.01.36`; `.31` was never published. A candidate is not a release until
 the frozen EXE, `.34 -> .35` transition, commit-pinned manifest and deployed
 VPS service have all been verified.
 
@@ -142,6 +142,8 @@ Windows executable replacement test and all live services.
 See [LOCAL_REVIEW.md](LOCAL_REVIEW.md) for the scope of the last comparison.
 See [OPEN_DECISIONS.md](OPEN_DECISIONS.md) for deliberately excluded policy
 choices which cannot be resolved safely from the current evidence.
+See [AUTOPILOT_ALGORITHM.md](AUTOPILOT_ALGORITHM.md) for the Snowy Ballad
+navigation and efficiency contract.
 
 ## Feature contract pattern
 

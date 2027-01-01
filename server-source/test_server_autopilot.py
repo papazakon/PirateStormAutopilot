@@ -60,6 +60,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(value['target_switch_ms'], [400, 700])
         self.assertEqual(value['attack_retry_ms'], [100, 200])
         self.assertEqual(value['chest_pass_distance'], [240, 360])
+        self.assertEqual(value['idle_chance_percent'], 5)
 
     def test_zero_target_delay_and_equal_bounds_are_valid(self):
         value = validate_autopilot_config(settings())
@@ -162,7 +163,7 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(any(row.kind == 'attack'
                             for row in planner.decide(world, .70)))
 
-    def test_center_mode_stays_central_and_loot_mode_reaches_edges(self):
+    def test_center_mode_prefers_center_then_loots_edge_when_wave_is_clear(self):
         world = self.world()
         world.npcs.clear()
         world.chests[10] = (2600, 2400, 0.0)
@@ -176,7 +177,7 @@ class PlannerTests(unittest.TestCase):
         world.chests.pop(10)
         second = next(row for row in planner.decide(world, .35)
                       if row.kind == 'move')
-        self.assertEqual((second.reason, second.target), ('patrol', None))
+        self.assertEqual((second.reason, second.target), ('chest', 11))
 
         full_map = self.world()
         full_map.npcs.clear()
@@ -216,7 +217,7 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse(any(row.kind == 'move' for row in commands))
         self.assertEqual(planner.move_target, 11)
 
-    def test_loot_mode_keeps_accepted_cluster_leg_when_new_chest_appears(self):
+    def test_loot_mode_refreshes_accepted_cluster_leg_when_new_chest_appears(self):
         world = self.world()
         world.npcs.clear()
         world.chests[10] = (2900, 2400, 0.0)
@@ -229,7 +230,11 @@ class PlannerTests(unittest.TestCase):
         planner.decide(world, .05)
         world.chests[12] = (2050, 2400, .1)
         commands = planner.decide(world, .30)
-        self.assertFalse(any(row.kind == 'move' for row in commands))
+        refreshed = next(row for row in commands if row.kind == 'move')
+        self.assertEqual(refreshed.target, first.target)
+        first_goal = struct.unpack('>hh', first.messages[0][1])
+        new_goal = struct.unpack('>hh', refreshed.messages[0][1])
+        self.assertLess(math.dist(first_goal, new_goal), 45)
         self.assertEqual(planner.move_reason, 'chest')
 
     def test_fast_mode_waits_for_central_enemy_until_last_three(self):
@@ -248,7 +253,7 @@ class PlannerTests(unittest.TestCase):
         attack = next(row for row in second if row.kind == 'attack')
         self.assertEqual(attack.target, 20)
 
-    def test_fast_mode_may_take_dense_nearby_cluster_then_returns_center(self):
+    def test_fast_mode_takes_dense_nearby_cluster_then_uses_soft_patrol(self):
         world = self.world()
         world.npcs.clear()
         for uid, point in enumerate(
@@ -259,18 +264,19 @@ class PlannerTests(unittest.TestCase):
         first = next(row for row in planner.decide(world, 0.0)
                      if row.kind == 'move')
         self.assertEqual(first.reason, 'chest')
-        self.assertIsNotNone(planner.excursion_target)
         planner.pending_move = None
         planner.move_goal = None
+        planner.move_reason = ''
+        planner.move_target = None
         planner.next_steer_at = 0.0
         world.chests.clear()
         returned = next(row for row in planner.decide(world, .6)
                         if row.kind == 'move')
         self.assertEqual((returned.reason, returned.target), ('patrol', None))
-        self.assertEqual(struct.unpack('>hh', returned.messages[0][1]),
-                         (2400, 2400))
+        goal = struct.unpack('>hh', returned.messages[0][1])
+        self.assertLessEqual(math.dist(goal, (2400, 2400)), 400)
 
-    def test_loot_mode_last_three_enemies_override_chest_detour(self):
+    def test_loot_mode_holds_final_enemy_until_known_chests_are_collected(self):
         world = self.world()
         world.npcs[7].x = 3900
         world.chests[50] = (2500, 2400, 0.0)
@@ -278,10 +284,19 @@ class PlannerTests(unittest.TestCase):
             settings(bonus_strategy='loot_map'), random.Random(34))
         commands = planner.decide(world, 0.0)
         movement = next(row for row in commands if row.kind == 'move')
-        self.assertEqual((movement.reason, movement.target),
-                         ('attack_range', 7))
+        self.assertEqual((movement.reason, movement.target), ('chest', 50))
+        self.assertFalse(any(row.kind == 'attack' for row in commands))
+        planner.pending_move = None
+        planner.move_goal = None
+        planner.move_reason = ''
+        planner.move_target = None
+        planner.next_steer_at = 0.0
+        world.chests.clear()
+        resumed = planner.decide(world, .1)
+        self.assertTrue(any(row.kind == 'move' and
+                            row.reason == 'attack_range' for row in resumed))
 
-    def test_far_chest_stays_deferred_until_final_cleanup(self):
+    def test_far_chest_is_looted_when_current_wave_is_clear(self):
         world = self.world()
         world.chests[11] = (4500, 4500, 0.0)
         planner = AutopilotPlanner(settings(), random.Random(12))
@@ -290,7 +305,23 @@ class PlannerTests(unittest.TestCase):
         self.assertFalse(any(row.reason == 'chest' for row in first))
         world.npcs.clear()
         second = planner.decide(world, .1)
-        self.assertFalse(any(row.reason == 'chest' for row in second))
+        self.assertTrue(any(row.reason == 'chest' for row in second))
+
+    def test_fast_chest_utility_expands_smoothly_with_progress(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings(), random.Random(40))
+        planner.wave_peak_alive = 10
+        cluster = [(0.0, 9, (4200, 4200))]
+        world.wave = 1
+        early = planner._fast_chest_probability(
+            world, (2400, 2400), cluster, 10)
+        end_of_wave = planner._fast_chest_probability(
+            world, (2400, 2400), cluster, 0)
+        world.wave = 8
+        late = planner._fast_chest_probability(
+            world, (2400, 2400), cluster, 10)
+        self.assertLess(early, end_of_wave)
+        self.assertLess(early, late)
 
     def test_final_wave_prioritizes_high_hp_and_approaches_it(self):
         world = self.world()
@@ -336,7 +367,7 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(any(row.kind == 'move'
                             for row in planner.decide(world, .60)))
 
-    def test_near_identical_combat_goal_keeps_existing_chest_route(self):
+    def test_near_identical_combat_goal_refreshes_existing_chest_route(self):
         world = self.world()
         world.npcs.clear()
         world.chests[9] = (2600, 2400, 0.0)
@@ -345,8 +376,9 @@ class PlannerTests(unittest.TestCase):
                          if row.kind == 'move')
 
         npc_type = __import__('server_autopilot').Npc
-        world.npcs[7] = npc_type(
-            7, 1000, 1000, 3800, 2400, False, .1)
+        for uid, y in enumerate((2200, 2350, 2500, 2650), 7):
+            world.npcs[uid] = npc_type(
+                uid, 1000, 1000, 3000, y, False, .1)
         commands = planner.decide(world, .1)
         self.assertFalse(any(row.kind == 'move' for row in commands))
         self.assertEqual(planner.pending_move['reason'], 'chest')
@@ -356,6 +388,48 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(planner.manual_quiet_until, 0.0)
         self.assertIsNone(planner.pending_move)
         self.assertEqual(planner.move_reason, 'chest')
+        planner.next_steer_at = .45
+        commands = planner.decide(world, .45)
+        self.assertIsNotNone(planner.pending_move)
+        refreshed = next(row for row in commands if row.kind == 'move')
+        self.assertEqual(refreshed.target, old_route.target)
+        old_goal = struct.unpack('>hh', old_route.messages[0][1])
+        new_goal = struct.unpack('>hh', refreshed.messages[0][1])
+        self.assertLess(math.dist(old_goal, new_goal), 45)
+
+    def test_selected_approach_is_not_clipped_to_center_circle(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings(), random.Random(39))
+        npc_type = __import__('server_autopilot').Npc
+        npc = npc_type(9, 1000, 1000, 3600, 2400, False, 0.0)
+        planner.attack_range = 300
+        goal, reason, target = planner._attack_approach(
+            world, (2400, 2400), 9, npc, 0.0, center_limit=380)
+        self.assertEqual((reason, target), ('attack_range', 9))
+        self.assertGreater(goal[0], 2400 + 380)
+
+    def test_chest_marker_corrections_keep_pickup_line_and_low_overhead(self):
+        planner = AutopilotPlanner(settings(), random.Random(42))
+        pos = (2400, 2400)
+        chest = (3400, 2400)
+        goal = (3700, 2400)
+        direct = math.dist(pos, goal)
+        points = [planner._steering_waypoint(
+            pos, goal, (2400, 2400), (4800, 4800), 'chest',
+            allow_edges=True) for _ in range(24)]
+        self.assertGreater(len(set(points)), 8)
+        for point in points:
+            self.assertLessEqual(math.dist(pos, point), direct * 1.10)
+            self.assertLessEqual(
+                planner._segment_distance(chest, pos, point), 36)
+
+    def test_movement_phase_gate_never_delays_attack(self):
+        world = self.world()
+        world.chests[9] = (2600, 2400, 0.0)
+        planner = AutopilotPlanner(settings(), random.Random(43))
+        planner._movement_phase_ready = lambda _world, _now: False
+        commands = planner.decide(world, 0.0)
+        self.assertTrue(any(row.kind == 'attack' for row in commands))
         self.assertFalse(any(row.kind == 'move' for row in commands))
 
     def test_out_of_range_abort_replans_closer_instead_of_spamming_attack(self):
@@ -402,6 +476,55 @@ class PlannerTests(unittest.TestCase):
                              for row in planner.decide(world, .10)))
         self.assertEqual(planner.move_goal, goal)
         self.assertEqual(planner.move_target, 9)
+
+    def test_confirmed_chest_pass_refreshes_same_destination(self):
+        world = self.world()
+        world.npcs.clear()
+        world.chests[9] = (3600, 2400, 0.0)
+        planner = AutopilotPlanner(
+            settings(bonus_strategy='loot_map'), random.Random(37))
+        first = next(row for row in planner.decide(world, 0.0)
+                     if row.kind == 'move')
+        goal = struct.unpack('>hh', first.messages[0][1])
+        self.assertGreater(goal[0], 3600)
+        confirm_move(world, first, .05, duration=2000)
+        planner.decide(world, .05)
+        planner.next_steer_at = .25
+        refreshed = next(row for row in planner.decide(world, .25)
+                         if row.kind == 'move')
+        self.assertEqual((refreshed.reason, refreshed.target), ('chest', 9))
+        refreshed_goal = struct.unpack('>hh', refreshed.messages[0][1])
+        self.assertLess(math.dist(refreshed_goal, goal), 45)
+        self.assertEqual(planner.route_target, 9)
+
+    def test_loot_route_finishes_corner_cluster_before_new_center_chest(self):
+        planner = AutopilotPlanner(
+            settings(bonus_strategy='loot_map'), random.Random(41))
+        corner = {
+            10: (4200, 4200),
+            11: (4380, 4200),
+            12: (4380, 4380),
+        }
+        initial = [(math.dist((3900, 3900), point), uid, point)
+                   for uid, point in corner.items()]
+        route = planner._update_loot_route((3900, 3900), initial)
+        self.assertEqual(set(route[:3]), set(corner))
+        rows = initial + [(0.0, 20, (2400, 2400))]
+        updated = planner._update_loot_route((4050, 4050), rows)
+        self.assertEqual(set(updated[:3]), set(corner))
+        self.assertEqual(updated[3], 20)
+
+    def test_center_preference_weakens_with_wave_and_wave_completion(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings(), random.Random(38))
+        planner.wave_peak_alive = 10
+        world.wave = 1
+        early = planner._center_loot_weight(world, 10)
+        end_of_wave = planner._center_loot_weight(world, 1)
+        world.wave = 8
+        late = planner._center_loot_weight(world, 10)
+        self.assertGreater(early, end_of_wave)
+        self.assertGreater(end_of_wave, late)
 
     def test_unconfirmed_move_times_out_then_replans(self):
         world = self.world()

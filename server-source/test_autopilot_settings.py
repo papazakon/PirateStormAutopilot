@@ -11,6 +11,24 @@ class AutopilotSettingsTests(unittest.TestCase):
         self.assertEqual(normalize_autopilot_settings({}),
                          DEFAULT_AUTOPILOT_SETTINGS)
 
+    def test_previous_defaults_migrate_but_custom_values_are_preserved(self):
+        migrated = normalize_autopilot_settings({
+            'target_acquire_ms': [600, 1000],
+            'target_switch_ms': [600, 1000],
+            'idle_chance_percent': 10,
+        })
+        self.assertEqual(migrated['target_acquire_ms'], [400, 700])
+        self.assertEqual(migrated['target_switch_ms'], [400, 700])
+        self.assertEqual(migrated['idle_chance_percent'], 5)
+        custom = normalize_autopilot_settings({
+            'target_acquire_ms': [250, 900],
+            'target_switch_ms': [300, 850],
+            'idle_chance_percent': 7,
+        })
+        self.assertEqual(custom['target_acquire_ms'], [250, 900])
+        self.assertEqual(custom['target_switch_ms'], [300, 850])
+        self.assertEqual(custom['idle_chance_percent'], 7)
+
     def test_zero_target_delay_means_immediate(self):
         value = default_autopilot_settings()
         value['target_switch_ms'] = [0, 0]
