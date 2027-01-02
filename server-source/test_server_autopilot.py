@@ -217,6 +217,96 @@ class NavigationBudgetTests(unittest.TestCase):
 
 
 class PlannerTests(unittest.TestCase):
+    def hidden_tail(self):
+        world = self.world()
+        world.npcs.clear()
+        world.sync_map(13, (4800, 4800), 9)
+        world.position_value = (1868, 3354)
+        world.apply(1012, object_body(7, x=2159, y=3217), 0.)
+        world.apply(1012, object_body(8, x=1502, y=4482), .5)
+        world.apply(1014, struct.pack('>I', 8), 1.25)
+        world.apply(1031, struct.pack('>I', 7), 1.96)
+        world.apply(1014, struct.pack('>I', 7), 2.)
+        world.chests = {42: (2050, 3040, 2.)}
+        return world
+
+    def test_tail_hidden_before_other_kill_checks_last_position_without_blind_attack(self):
+        world = self.hidden_tail()
+        planner = AutopilotPlanner(settings(), random.Random(3))
+        move, = planner.decide(world, 2.1)
+        self.assertEqual((move.kind, move.reason), ('move', 'reacquire'))
+        self.assertGreater(planner.pending_move['goal'][1], 3354)
+        self.assertNotIn(8, world.npcs)
+        planner.mark_dispatched(move, 2.1)
+        world.apply(1012, object_body(8, x=1920, y=3380), 2.15)
+        actions = planner.decide(world, 2.15)
+        self.assertIn(('attack', 8), [(c.kind, c.target) for c in actions])
+        self.assertIsNone(planner.pending_move)
+
+    def test_hidden_tail_sweeps_on_course_and_disposes_of_expired_hints(self):
+        for case in ('on_course', 'expiry', 'zero', 'destroyed', 'wave', 'reached'):
+            with self.subTest(case=case):
+                world = self.hidden_tail()
+                now = 2.1
+                if case == 'on_course':
+                    world.chests[43] = (1780, 3625, 2.)
+                elif case == 'expiry':
+                    now = 10.
+                elif case == 'zero':
+                    world.apply(1153, struct.pack('>II', 8, 0), 2.01)
+                elif case == 'destroyed':
+                    world.apply(1031, struct.pack('>I', 8), 2.01)
+                elif case == 'wave':
+                    world.sync_map(13, (4800, 4800), 1)
+                    world.position_value = (1868, 3354)
+                    world.chests[42] = (2050, 3040, 2.)
+                else:
+                    world.position_value = (1660, 4020)
+                planner = AutopilotPlanner(settings(), random.Random(5))
+                move, = planner.decide(world, now)
+                self.assertEqual((move.kind, move.reason), ('move', 'chest'))
+                self.assertEqual(move.target, 43 if case == 'on_course' else 42)
+
+    def test_known_water_retry_does_not_cycle_to_another_recent_failure(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings())
+        pos = (2171, 1030)
+        for point in [(2250, 1190), (2008, 1199)]:
+            world.chart.water(point)
+        planner.failed_markers.extend([(1., pos, (2250, 1190)), (1.5, pos, (2142, 1193))])
+        planner.last_decide_at = 1.56
+        self.assertEqual(planner._nearby_water(world, pos, (2210, 1110), (2142, 1193)),
+                         (2008, 1199))
+
+    def test_tail_keeps_acknowledged_search_until_refresh_or_reward(self):
+        world = self.hidden_tail()
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        move, = planner.decide(world, 2.1)
+        planner.mark_dispatched(move, 2.1)
+        confirm_move(world, move, 2.12, 1200)
+        planner.decide(world, 2.12)
+        planner.refresh_at = 2.65
+        self.assertFalse(planner.decide(world, 2.35))
+        world.apply(1186, b'', 2.4)
+        self.assertFalse(planner.decide(world, 2.8))
+        self.assertFalse(world.lost_positions)
+
+    def test_timeout_during_motion_does_not_repeat_failed_overrun(self):
+        from unittest.mock import patch
+        world = self.world()
+        world.npcs.clear()
+        world.chests = {20: (2670, 2400, 0.)}
+        planner = AutopilotPlanner(settings(), random.Random(9))
+        with patch.object(planner, '_steering_waypoint', return_value=(2850, 2400)):
+            move, = planner.decide(world, 0.)
+            planner.mark_dispatched(move, 0.)
+            world.position_value = (2550, 2400)
+            planner.decide(world, .44)
+            retry, = planner.decide(world, .56)
+            self.assertEqual(retry.reason, 'chest')
+            self.assertEqual(planner.pending_move['goal'], (2670, 2400))
+            self.assertFalse(world.chart.red)
+
     def world(self):
         world = AutopilotWorld(5)
         world.sync_map(13, (4800, 4800), 1)

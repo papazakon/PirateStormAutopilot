@@ -6,6 +6,48 @@ from auto_repair import AutoRepair
 
 
 class AutoRepairTests(unittest.TestCase):
+    def test_timeout_progress_does_not_cross_interruption_reset_or_retry_window(self):
+        for case in ('hit', 'shot', 'stop', 'reset', 'expired'):
+            with self.subTest(case=case):
+                repair = AutoRepair()
+                repair.response_timeout = .6
+                snapshot = {'player': {'hp': 900, 'max_hp': 1000}}
+                repair.next_message(snapshot, True, True, True, 10.)
+                repair.next_message(snapshot, True, True, True, 10.61)
+                if case == 'hit':
+                    repair.record_health(800, 10.62)
+                if case == 'shot':
+                    repair.observe({'dir': 'out', 'id': 1023}, 10.62)
+                if case == 'stop':
+                    repair.observe({'dir': 'in', 'id': 1073}, 10.62)
+                if case == 'reset':
+                    repair.reset()
+                repair.record_health(920, 11.1 if case == 'expired' else 10.65)
+                self.assertFalse(repair.active)
+
+    def test_duplicate_accept_cannot_postpone_stall_or_change_timeout(self):
+        repair = AutoRepair()
+        snapshot = {'player': {'hp': 900, 'max_hp': 1000}}
+        self.assertEqual(repair.next_message(snapshot, True, True, True, 10.), 1070)
+        for t in (10.01, 11., 12.4):
+            repair.observe({'dir': 'in', 'id': 1072}, now=t)
+        self.assertEqual(len(repair.response_samples), 1)
+        self.assertEqual(repair.next_message(snapshot, True, True, True, 12.52), 1071)
+        repair.observe({'dir': 'in', 'id': 1073, 'detail': '00'}, now=12.56)
+        self.assertEqual(len(repair.response_samples), 1)
+
+    def test_late_hp_progress_between_timeout_and_retry_prevents_duplicate_start(self):
+        repair = AutoRepair()
+        repair.response_timeout = .6
+        snapshot = {'player': {'hp': 47778, 'max_hp': 48235}}
+        self.assertEqual(repair.next_message(snapshot, True, True, True, 10.), 1070)
+        self.assertIsNone(repair.next_message(snapshot, True, True, True, 10.61))
+        self.assertEqual(repair.last_decision, 'response_timeout')
+        snapshot['player']['hp'] = 48100
+        self.assertIsNone(repair.next_message(snapshot, True, True, True, 10.73))
+        self.assertTrue(repair.active)
+        self.assertEqual(repair.next_message(snapshot, True, True, True, 13.24), 1071)
+
     def test_old_failure_floor_does_not_override_manual_delay(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'repair.json'

@@ -240,8 +240,14 @@ class AutoRepair:
                 self.active = self.pending = False
         elif direction == 'in':
             for repair_id, reason in repair_events(event):
-                self._record_response(now)
+                # Only a first response to an outstanding start measures
+                # latency. A subsequent stop can arrive many seconds later.
+                if self.pending and (repair_id == 1072 or reason in (2, 5)):
+                    self._record_response(now)
                 if repair_id == 1072:
+                    if self.active and not self.pending:
+                        # Repeated state notifications are not HP progress.
+                        continue
                     self.rejected_at = None
                     self.active = True
                     self.pending = False
@@ -251,6 +257,8 @@ class AutoRepair:
                         self.current_attempt['ack_at'] = now
                         self.current_attempt['outcome'] = 'accepted'
                 elif repair_id == 1073:
+                    if self.current_attempt and self.current_attempt['outcome'] == 'timeout':
+                        self.current_attempt['outcome'] = 'stopped'
                     was_active = self.active
                     rejected = self.pending and not was_active and reason in (2, 5)
                     if self.retry_interval_ms is not None and not was_active and not rejected:
@@ -312,9 +320,16 @@ class AutoRepair:
                 self.rejected_at = None
                 self.retry_after = 0.0
                 self.last_decision = 'pending_interrupted_by_damage'
-        if self.last_hp is not None and hp > self.last_hp and (self.pending or self.active):
+        # A late heal may beat the retry even though the response deadline
+        # already elapsed. Limit this evidence to the same uninterrupted
+        # attempt, within the retry window plus one scheduler tick.
+        attempt = self.current_attempt
+        late_gain = (attempt and attempt['outcome'] == 'timeout'
+                     and not attempt['combat_after'] and now <= self.retry_after + .25)
+        if self.last_hp is not None and hp > self.last_hp and (self.pending or self.active or late_gain):
             self.active = True
             self.pending = False
+            self.rejected_at = None
             self.last_hp_gain = now
             if self.current_attempt is not None:
                 self.current_attempt['hp_grew'] = True
@@ -373,6 +388,8 @@ class AutoRepair:
             return None
         if self.pending:
             self.pending = False
+            if self.current_attempt is not None:
+                self.current_attempt['outcome'] = 'timeout'
             self.rejected_at = now if self.retry_interval_ms is not None else None
             self.retry_after = now + 0.10
             self.last_decision = 'response_timeout'

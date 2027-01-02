@@ -45,6 +45,7 @@ LOOT_RECHECK_DISTANCE = 720.0
 MOVE_PHASE_SECONDS = 0.250
 # A ship at the visibility edge can return on the next world update.
 VISIBILITY_GRACE = MOVE_PHASE_SECONDS + .065
+TAIL_SEARCH_SECONDS = 4.
 SPAWN_SPREAD_SECONDS = 6 * MOVE_PHASE_SECONDS
 OPTIONAL_STEER_SECONDS = (.27, .69)
 STEER_PERIOD = .495
@@ -199,6 +200,7 @@ class AutopilotWorld:
         self.npcs = {}
         self.wave_seen = set()
         self.wave_kills = set()
+        self.lost_positions = {}
         self.last_kill_at = None
         self.last_hidden = None
         self.last_near_removal = None
@@ -255,6 +257,7 @@ class AutopilotWorld:
     def _reset_wave_progress(self):
         self.wave_seen.clear()
         self.wave_kills.clear()
+        self.lost_positions.clear()
         self.last_kill_at = None
 
     def briefly_hidden(self, uid, now):
@@ -263,6 +266,8 @@ class AutopilotWorld:
                     and not self.npcs and now < hidden[2])
 
     def _hidden_kill(self, uid, hp):
+        if hp == 0:
+            self.lost_positions.pop(uid, None)
         if hp == 0 and self.last_hidden and uid == self.last_hidden[0]:
             self.last_hidden = None
             return True
@@ -294,6 +299,7 @@ class AutopilotWorld:
                     self.chart.water(self.position_value)
                 self.move = None
             elif row['kind'] in (0, 1) and not row['human']:
+                self.lost_positions.pop(uid, None)
                 if self.map_id == 13:
                     self.wave_seen.add(uid)
                 self.last_hidden = None
@@ -332,8 +338,15 @@ class AutopilotWorld:
             removed = self.npcs.pop(uid, None)
             # Visibility loss is not a kill. Never keep a hidden NPC in
             # the attack list, only protect the course we already chose.
-            if kind == 1014 and removed and removed.hp > 0 and not self.npcs:
-                self.last_hidden = (uid, self.wave, now + VISIBILITY_GRACE)
+            if kind == 1014 and removed and removed.hp > 0:
+                # The penultimate opponent can still be visible at this
+                # point. Remember the sighting separately from firing state.
+                if self.map_id == 13 and uid in self.wave_seen and uid not in self.wave_kills:
+                    self.lost_positions[uid] = (removed.position(now), now)
+                    if len(self.lost_positions) > 4:
+                        self.lost_positions.pop(next(iter(self.lost_positions)))
+                if not self.npcs:
+                    self.last_hidden = (uid, self.wave, now + VISIBILITY_GRACE)
             elif kind == 1031:
                 # HP may already be zero and the NPC removed. A visibility
                 # loss alone or a duplicate destruction must not count.
@@ -403,6 +416,7 @@ class AutopilotWorld:
                     self.unseen_loot.pop(next(iter(self.unseen_loot)))
             return True
         if kind == 1186 and self.map_id == 13:
+            self.lost_positions.clear()
             self.reward_available = True
             return True
         return False
@@ -1317,6 +1331,28 @@ class AutopilotPlanner:
                  center[1] + math.sin(angle) * radius), size)
         return self.patrol_goal, 'patrol', None
 
+    def _lost_course(self, world, pos, now, remaining):
+        """One short look toward a recent sighting, never an attack."""
+        if world.npcs or not 1 <= remaining <= 2 or now < self.manual_quiet_until:
+            return None
+        choices = []
+        for uid, (point, seen) in tuple(world.lost_positions.items()):
+            distance = math.dist(pos, point)
+            age = now - seen
+            if age >= TAIL_SEARCH_SECONDS or distance <= self.attack_range:
+                del world.lost_positions[uid]
+                continue
+            if age < VISIBILITY_GRACE or self.passage.blocked(pos, point):
+                continue
+            choices.append((distance, uid, point))
+        if not choices:
+            return None
+        distance, uid, point = min(choices)
+        stride = min(540., max(180., distance - self.attack_range + 60.))
+        goal = self._clamp(tuple(a + (b-a)*stride/distance for a, b in zip(pos, point)),
+                           world.map_size)
+        return goal, 'reacquire', uid
+
     def _finish_course(self, world, pos, npc, turn_at, movement, approach, committed):
         """Only take incidental loot when closing on the last one or two ships."""
         if movement and movement[1] == 'bypass':
@@ -1467,7 +1503,10 @@ class AutopilotPlanner:
         pending = self.pending_move
         if pending is None:
             return
+        hint = world.lost_positions.get(pending['target'])
         target_gone = (
+            pending['reason'] == 'reacquire' and (
+                bool(world.npcs) or not hint or now - hint[1] >= TAIL_SEARCH_SECONDS) or
             pending['reason'] == 'chest' and
             pending['target'] not in world.chests and
             not self._route_has_collectible(
@@ -1866,6 +1905,18 @@ class AutopilotPlanner:
             hint = world.unseen_loot.get(self.move_target)
             accepted_route = bool(hint and now - hint[1] <= LOOT_MEMORY_SECONDS and
                                   math.dist(pos, hint[0]) > LOOT_RECHECK_DISTANCE)
+        lost = self._lost_course(world, pos, now, remaining) if not alive else None
+        if accepted_route and self.move_reason == 'reacquire':
+            accepted_route = bool(lost and lost[2] == self.move_target)
+        elif lost and self.move_reason != 'bypass':
+            # Retain useful pickups on this heading. A large cluster on
+            # the opposite side must not carry us out of sight for a wave.
+            if accepted_route and self.move_reason == 'chest' and self.move_target in world.chests:
+                pickup = world.chests[self.move_target][:2]
+                accepted_route = (math.dist(pos, pickup) <= CHEST_PICKUP_RADIUS + 100
+                                  or self._segment_distance(pickup, pos, lost[0]) <= CHEST_PICKUP_RADIUS)
+            else:
+                accepted_route = False
         if accepted_route:
             # Keep the accepted sweep until a better pickup line or a
             # mandatory turn warrants an update.
@@ -1873,6 +1924,11 @@ class AutopilotPlanner:
                 self.route_goal or self.move_goal,
                 self.route_reason or self.move_reason,
                 self.route_target if self.route_reason else self.move_target)
+        elif lost:
+            self.patrol_goal = None
+            self.idle_until = 0.
+            loot_movement = self._movement(world, pos, now, working_radius,
+                                           intercept=lost[0], reaction_pickup=True) or lost
         else:
             loot_movement = self._movement(
                 world, pos, now, working_radius,
@@ -1961,7 +2017,7 @@ class AutopilotPlanner:
         if reason == 'bypass' or self.passage.blocked(pos, command_goal):
             command_goal = goal
         command_goal = self._water_marker(world, pos, command_goal, reason, target)
-        if reason in ('patrol', 'attack_range', 'search', 'bypass') and self.failed_markers:
+        if reason in ('patrol', 'attack_range', 'search', 'bypass', 'reacquire') and self.failed_markers:
             # One timeout is not evidence of an island. If the next leg
             # would try almost the same point from rest, use a known
             # nearby water sample instead. No persistent chart edit here.
@@ -1978,7 +2034,10 @@ class AutopilotPlanner:
             # from a single timeout.
             stamp, origin, failed = self.failed_markers[-1]
             anchor = world.chests[target][:2]
-            if (now - stamp < 1.6 and math.dist(pos, origin) <= 24
+            # The prior leg can still be moving when a new endpoint
+            # times out. Don't repeat that same overrun from the new origin.
+            if (now - stamp < 1.6 and (math.dist(pos, origin) <= 24
+                                      or math.dist(command_goal, failed) < 75)
                     and math.dist(failed, anchor) > 40
                     and self._segment_distance(anchor, origin, failed) <= CHEST_PICKUP_RADIUS
                     and not self.passage.blocked(pos, anchor, visible_pickup=True)
@@ -2016,12 +2075,15 @@ class AutopilotPlanner:
     def _nearby_water(self, world, pos, goal, failed):
         chart = world.chart
         x, y = chart._cell(goal)
+        avoid = [point for stamp, origin, point in self.failed_markers
+                 if self.last_decide_at - stamp < 1.6 and math.dist(pos, origin) <= 24]
         candidates = []
         for i in range(x - 10, x + 11):
             for j in range(y - 10, y + 11):
                 point = chart.green.get((i, j))
                 if (not point or math.dist(pos, point) < 155 or
-                        math.dist(failed, point) < 75 or self.passage.blocked(pos, point)):
+                        math.dist(failed, point) < 75 or self.passage.blocked(pos, point)
+                        or any(math.dist(point, old) < 75 for old in avoid)):
                     continue
                 cost = math.dist(goal, point) + .25 * math.dist(pos, point)
                 candidates.append((cost, point))
