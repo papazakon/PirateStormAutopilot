@@ -327,7 +327,7 @@ class GameSession(FinisherMixin):
                         struct.pack_into('>H', frame, 4,
                                          (original_seq + self.seq_offset) & 65535)
                     write_mono = time.monotonic() if msg_id == 1070 else None
-                    if msg_id in (1130,1579):
+                    if msg_id in (1017,1130,1579):
                         self.arena.other_send(self, msg_id, frame[15:])
                     self.up_writer.write(frame)
                     self.last_forwarded_seq = (original_seq + self.seq_offset) & 65535

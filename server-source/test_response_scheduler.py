@@ -41,6 +41,33 @@ class ResponseSchedulerTests(unittest.TestCase):
         }
         return keeper, controller
 
+    def test_reload_boost_exclusive_lifetime_and_removal(self):
+        for ident,other,duration,cooldown in [(62,52,30,900),(52,62,60,300)]:
+            with self.subTest(item=ident):
+                _,c = self.make_controller()
+                group = {'skip_active':False}
+                c.inventory = {52:{'qty':3},62:{'qty':3}}
+                def packet(kind,body,now):
+                    c.apply(dict(event('in',kind,body),time=now))
+                def status(ident,now):
+                    return c._availability({'type':'item','id':ident},group,now)
+                packet(1080,struct.pack('>hhBBiHHBBh',138,138,5,1,30,1,1086,3,8,-37),90)
+                self.assertEqual(status(other,91),'ready')
+                packet(1080,struct.pack('>hhBBiHHBBh',128,128,1,1,duration,1,1086,3,8,-15),100)
+                packet(1134,struct.pack('>hi',ident,cooldown*1000),100)
+                self.assertTrue(status(other,100+duration-.01).startswith('skip'))
+                self.assertEqual(status(other,100+duration),'ready')
+                self.assertEqual(c._availability({'type':'order','id':6},group,105),'ready')
+                packet(1084,struct.pack('>hiH',128,20,0),120)
+                self.assertEqual(c.reload_remaining(other,125),15)
+                packet(1085,struct.pack('>h',128),126)
+                self.assertEqual(status(other,127),'ready')
+                self.assertTrue(status(ident,127).startswith('skip'))
+                packet(1134,struct.pack('>hi',ident,(cooldown-10)*1000),500)
+                self.assertAlmostEqual(c.reload_remaining(other,500),duration-10)
+                c.reset()
+                self.assertEqual(c.reload_remaining(other,510),0)
+
     def test_rejection_retries_same_order_then_accepted_gap_is_801_ms(self):
         _keeper, controller = self.make_controller()
         group = validate_group({

@@ -93,6 +93,8 @@ class _DispatchGuard:
 
 
 class GroupController:
+    # Active time and personal cooldown (seconds) for the two -15% boosts.
+    RELOAD_ITEMS = {52: (60, 300), 62: (30, 900)}
     RESPONSE_TIMEOUT_S = 1.2
     MAX_RESPONSE_RETRIES = 10
     RESPONSE_RETRY_WINDOW_S = 15.0
@@ -106,6 +108,8 @@ class GroupController:
         self.repeat_blocked_until = {}
         self.orders = {}
         self.buffs = {}
+        self._reload_buffs = set()
+        self._reload_fallback = 0.0
         self.selected = None
         self.target_valid = False
         self.busy = False
@@ -196,6 +200,8 @@ class GroupController:
         self.repeat_blocked_until.clear()
         self.orders.clear()
         self.buffs.clear()
+        self._reload_buffs.clear()
+        self._reload_fallback = 0.0
         self.selected = None
         self.target_valid = False
         self.confirmed.clear()
@@ -257,6 +263,8 @@ class GroupController:
             elif kind == 'item_amount':
                 old = self.inventory.setdefault(ident, {})
                 if old.get('qty') is not None and data['value'] < old['qty']:
+                    if ident in self.RELOAD_ITEMS and not self.reload_remaining(ident, now):
+                        self._reload_fallback = now + self.RELOAD_ITEMS[ident][0]
                     self.confirmed.add(('item', ident))
                     self._match_response(('item', ident), True)
                     if old.get('cooldown_ms'):
@@ -264,6 +272,11 @@ class GroupController:
                             ('item', ident), old['cooldown_ms'], now)
                 old['qty'] = data['value']
             elif kind == 'item_cooldown':
+                if ident in self.RELOAD_ITEMS and not self.reload_remaining(ident, now):
+                    duration, cooldown = self.RELOAD_ITEMS[ident]
+                    remaining = data['value'] / 1000
+                    if cooldown-duration < remaining <= cooldown:
+                        self._reload_fallback = now + duration - (cooldown-remaining)
                 safety = 0.001 if getattr(self.keeper, 'response_driven', False) else 0.0
                 self.inventory.setdefault(ident, {})['cooldown_until'] = (
                     now + data['value'] / 1000 + safety)
@@ -328,12 +341,18 @@ class GroupController:
                 state['graphics'] = data.get('graphics', state.get('graphics'))
                 state['until'] = None if data['duration'] < 0 else now + data['duration']
                 self.buffs[ident] = state
+                if data.get('reload_boost') or ident in self._reload_buffs:
+                    self._reload_buffs.add(ident)
+                    self._reload_fallback = 0.0
                 if kind == 'buff_add' and self.last_action and now - self.last_action[2] < 3:
                     if self.last_action[0] == 'item':
                         self.inventory.setdefault(self.last_action[1], {})['buff'] = ident
                         self.confirmed.add(('item', self.last_action[1]))
             elif kind == 'buff_remove':
                 self.buffs.pop(ident, None)
+                if ident in self._reload_buffs:
+                    self._reload_buffs.discard(ident)
+                    self._reload_fallback = 0.0
             elif kind == 'select':
                 self.selected = ident if ident > 0 else None
             elif kind == 'remove_object' and ident == self.selected:
@@ -471,6 +490,17 @@ class GroupController:
             any(n.get('id') == target and (n.get('hp') or 0) > 0 for n in snapshot.get('npcs', [])) or
             any(e.get('uid') == target and e.get('present') for e in entities.get('entities', []))))
 
+    def reload_remaining(self, ident, now):
+        if ident not in self.RELOAD_ITEMS:
+            return 0.0
+        until = self._reload_fallback
+        for buff in self._reload_buffs:
+            end = self.buffs.get(buff, {}).get('until', 0)
+            if end is None:
+                return float('inf')
+            until = max(until, end)
+        return max(0.0, until-now)
+
     def _active_remaining(self, action, now):
         buff = (ORDER_TO_BUFF.get(action['id']) if action['type'] == 'order' else
                 self.inventory.get(action['id'], {}).get('buff', ITEM_TO_BUFF.get(action['id'])))
@@ -484,6 +514,8 @@ class GroupController:
         return float('inf') if until is None else max(0, until - now)
 
     def _availability(self, action, group, now):
+        if action['type'] == 'item' and self.reload_remaining(action['id'], now):
+            return 'skip:уже действует ускорение перезарядки'
         if group['skip_active'] and self._active_remaining(action, now) > group['threshold']:
             return 'skip'
         if action['type'] == 'order':
@@ -663,6 +695,9 @@ class GroupController:
                     if 0 < delay < float('inf'):
                         waits.append(delay)
                 if action['type'] == 'item':
+                    remaining = self.reload_remaining(action['id'], now)
+                    if 0 < remaining < float('inf'):
+                        waits.append(remaining)
                     retry = self.unknown_retry_at.get(action['id'], 0)
                     if retry > now:
                         waits.append(retry - now)

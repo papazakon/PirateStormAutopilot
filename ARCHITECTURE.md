@@ -6,13 +6,22 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.54` is `2027.01.02.53`.
+The release baseline for `2027.01.02.55` is `2027.01.02.54`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
 
+- Arena .55 adds independent optional following and an emergency profile.
+  Both default off. Follow only eligible visible players. Use an offset
+  within 30 units, respect manual overrides and suspend movement during stun.
+  A low HP crossing triggers one run. Re-arm only above the threshold.
+  Settle earlier writes, preserve shared windows, restart the original
+  primary list from its first step and keep the moon wait cursor on renewal.
+  On removal or sinking cancel all pending work and disarm one-shot mode.
+  The two consumable -15% reload effects exclude one another only for
+  their active duration, independently of the captain's reload order.
 - Arena .54 keeps the opening delay editable from zero even with multiple
   steps. Removing the opener retains that delay on the first slot. The
   shared gap applies to later steps and to the next control after a miss.

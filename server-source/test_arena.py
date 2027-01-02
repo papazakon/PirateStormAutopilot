@@ -397,6 +397,224 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await batch(800,hit(42))
         self.assertEqual(len(self.out),2)
 
+    def emergency_case(self, main=None, emergency=None, **extra):
+        shield = new_arena_profile()['steps'][0]
+        if main is None:
+            main = [shield,dict(shield,id=25,delay_ms=801)]
+        if emergency is None:
+            emergency = [dict(shield,id=24,opening='wait')]
+        return self.dual(main,main,trigger_emergency=True,emergency_hp=50,
+                         emergency_profile=dict(new_arena_profile(),steps=emergency),**extra)
+
+    @staticmethod
+    def used(n):
+        return (1133,struct.pack('>hi',n,8))
+
+    def items_sent(self):
+        return [int.from_bytes(b,'big') for k,b in self.out if k==1130]
+
+    async def test_emergency_restart_original_first_step_after_shared_gap(self):
+        data,batch = self.emergency_case()
+        await batch(0,hit(42))
+        await batch(24,self.used(46))
+        self.s.player_hp = 50
+        await batch(120)
+        await batch(800)
+        self.assertEqual(self.items_sent(),[46])
+        await batch(802)
+        self.assertEqual(self.items_sent(),[46,24])
+        await batch(830,self.used(24))
+        self.assertEqual(self.a.runner.index,0)
+        await batch(1602)
+        self.assertEqual(self.items_sent(),[46,24])
+        await batch(1604)
+        self.assertEqual(self.items_sent(),[46,24,46])
+        self.assertEqual(self.a.direction,'incoming')
+        await batch(1610,self.used(46))
+        await batch(2406)
+        self.assertEqual(self.items_sent(),[46,24,46,25])
+
+    async def test_emergency_stun_then_heal_recross_while_primary_disabled(self):
+        data,batch = self.emergency_case(trigger_incoming=False,trigger_outgoing=False)
+        self.s.player_hp = 50
+        await batch(0,effect_on(7,7))
+        await batch(1800)
+        self.assertFalse(self.out)
+        await batch(2000,effect_off(7,7))
+        self.assertEqual(self.items_sent(),[24])
+        await batch(2020,self.used(24))
+        self.a.configure(dict(data,revision=2),session=self.s)
+        self.s.player_hp = 20
+        await batch(3090)
+        self.assertEqual(self.items_sent(),[24])
+        self.s.player_hp = 51
+        await batch(3100)
+        self.s.player_hp = 48
+        await batch(3110)
+        self.assertEqual(self.items_sent(),[24,24])
+        self.s.player_hp = 0
+        await batch(3200)
+        self.assertIsNone(self.a._urgent)
+
+    async def test_emergency_preserves_pending_primary_reply_and_stun(self):
+        _,batch = self.emergency_case()
+        await batch(0,hit(7,42))
+        self.s.player_hp = 30
+        await batch(10,effect_on(7,53))
+        await batch(40,self.used(46))
+        await batch(1800)
+        self.assertEqual(self.items_sent(),[46])
+        await batch(2500,effect_off(7,53))
+        self.assertEqual(self.items_sent(),[46,24])
+        await batch(2520,self.used(24))
+        await batch(3302)
+        self.assertEqual(self.a.direction,'outgoing')
+        self.assertEqual(self.items_sent(),[46,24,46])
+
+    async def test_emergency_during_moon_release_or_extension(self):
+        shield,eagle,_,_=new_arena_profile()['steps']
+        waiting=dict(new_arena_profile(),steps=[
+            dict(shield,id=28),dict(shield,id=64,delay_ms=801)])
+        for expired in (False,True):
+            with self.subTest(expired=expired):
+                self.setUp()
+                _,batch = self.emergency_case(
+                    main=[dict(eagle,delay_ms=0),shield],
+                    emergency=[dict(shield,id=22),dict(shield,id=111,delay_ms=801)],
+                    trigger_waiting=True,waiting_profile=waiting)
+                await batch(0,hit(42),effect_on(42,1))
+                self.assertEqual(self.items_sent(),[28])
+                self.s.player_hp=40
+                await batch(15)
+                await batch(30,self.used(28))
+                await batch(802)
+                await batch(828,self.used(22))
+                await batch(910,effect_off(42,1) if expired else effect_on(42,1))
+                await batch(1604)
+                await batch(1650,self.used(111))
+                await batch(2404)
+                self.assertEqual(self.items_sent(),[28,22,111])
+                await batch(2406)
+                self.assertEqual(self.items_sent(),[28,22,111,59 if expired else 64])
+                if not expired:
+                    await batch(2430,self.used(64))
+                    await batch(3300,effect_off(42,1))
+                    self.assertEqual(self.items_sent(),[28,22,111,64,59])
+                self.a.close()
+
+    async def test_emergency_never_targets_self_and_respects_alternatives(self):
+        shield,_,_,_=new_arena_profile()['steps']
+        _,batch=self.emergency_case(emergency=[priority_step(dict(shield,id=7),shield)])
+        self.s.player_hp=25
+        await batch(0)
+        self.assertEqual(self.items_sent(),[46])
+
+    async def test_approach_rocket_before_marker_and_manual_override(self):
+        _,eagle,shock,mine=new_arena_profile()['steps']
+        _,batch = self.dual([priority_step(mine,eagle,shock)],[eagle],approach=True)
+        self.a.players.add(42)
+        self.a.routes={7:(0,0,[(100,100,0)]),42:(0,0,[(430,200,0)])}
+        await batch(0,hit(42))
+        self.assertEqual([k for k,b in self.out],[1130,1017])
+        self.assertEqual(self.items_sent(),[59])
+        x,y=struct.unpack('>hh',self.out[1][1])
+        self.assertTrue(0<(x-430)**2+(y-200)**2<=30**2)
+        await batch(25,effect_on(42,7))
+        await batch(420)
+        self.assertEqual(len(self.out),2)
+        self.a.routes[42]=(0,0,[(600,400,0)])
+        await batch(450)
+        self.assertEqual(self.out[-1][0],1017)
+        self.assertEqual(len(self.out),3)
+        self.a.other_send(self.s,1017,b'')
+        self.a.routes[42]=(0,0,[(800,400,0)])
+        await batch(850,hit(42))
+        self.assertEqual(sum(k==1017 for k,b in self.out),2)
+
+    async def test_follow_independent_of_primary_respects_guild_stun_and_removal(self):
+        _,batch=self.dual([],[],trigger_incoming=False,trigger_outgoing=False,
+                          approach=True,excluded_guilds=['TRV'])
+        self.a.routes={7:(0,0,[(700,300,0)])}
+        await batch(0,guild_ship(43,b'TRV'),hit(43))
+        self.assertFalse(self.out)
+        await batch(10,guild_ship(42,b'ABC'),effect_on(7,7),hit(7,42))
+        self.assertFalse(self.out)
+        await batch(1120,effect_off(7,7))
+        self.assertEqual([k for k,b in self.out],[1017])
+        await batch(1500,(1014,struct.pack('>I',42)))
+        self.assertIsNone(self.a._follow_target)
+        self.assertFalse(self.a.source)
+
+    async def test_terminal_events_disarm_single_during_emergency_and_discard_late_results(self):
+        for end in ('target_lost','target_sunk','own_sunk','own_hp','target_hp','target_zero_hit'):
+            with self.subTest(end=end):
+                self.setUp()
+                _,batch=self.emergency_case(single=True,approach=True)
+                self.a.players.add(42)
+                self.a.routes={7:(0,0,[(100,100,0)]),42:(0,0,[(300,300,0)])}
+                await batch(0,hit(42))
+                await batch(25,self.used(46))
+                self.s.player_hp=40
+                await batch(802)
+                self.assertEqual(self.items_sent(),[46,24])
+                records=[]
+                if end=='own_hp':
+                    self.s.player_hp=0
+                elif end=='target_hp':
+                    self.s.last_hp[42]=0
+                elif end=='target_zero_hit':
+                    records=[(1025,struct.pack('>IIBhBiB',7,42,0,0,2,0,4))]
+                else:
+                    records=[(1014 if end=='target_lost' else 1031,
+                              struct.pack('>I',7 if end=='own_sunk' else 42))]
+                await batch(811,*records)
+                self.assertFalse(self.a.enabled)
+                self.assertIsNone(self.a.timer)
+                self.assertIsNone(self.a._urgent)
+                self.assertIsNone(self.a._follow_target)
+                self.assertIsNone(self.a.source)
+                self.assertEqual(self.a.result,'cancelled')
+                sent=len(self.out)
+                self.s.player_hp=40
+                await batch(1800,entity(42,True),self.used(24),hit(42))
+                self.assertEqual(len(self.out),sent)
+
+    async def test_unrelated_departure_keeps_wait_and_low_hp_trigger_intact(self):
+        _,batch=self.emergency_case()
+        await batch(0,hit(42),effect_on(7,7))
+        self.s.player_hp=40
+        await batch(15,(1014,struct.pack('>I',43)))
+        self.assertEqual(self.a.source,42)
+        await batch(900,effect_off(7,7))
+        self.assertEqual(self.items_sent(),[24])
+        await batch(920,(1014,struct.pack('>I',42)))
+        self.assertTrue(self.a.enabled)
+        await batch(1800,entity(42,True),self.used(24))
+        self.assertEqual(self.items_sent(),[24])
+        await batch(1820,hit(42))
+        self.assertEqual(self.items_sent(),[24,46])
+
+    async def test_active_reload_goes_straight_to_lunar_accuracy(self):
+        from test_response_scheduler import ResponseSchedulerTests,event
+        _,groups=ResponseSchedulerTests().make_controller()
+        groups.inventory={52:{'qty':3},62:{'qty':3},25:{'qty':7}}
+        groups.apply(event('in',1080,struct.pack('>hhBBiHHBBh',128,128,1,1,30,1,1086,3,8,-15)))
+        self.s.automation=SimpleNamespace(groups=groups,observe=lambda *args,**kw:None)
+        shield=new_arena_profile()['steps'][0]
+        slot=priority_step(*(dict(shield,id=i) for i in [62,52,25]))
+        _,batch=self.dual([slot],[shield])
+        await batch(0,hit(42))
+        self.assertEqual(self.items_sent(),[25])
+
+    async def test_emergency_refusal_does_not_consume_shared_window(self):
+        shield=new_arena_profile()['steps'][0]
+        _,batch=self.emergency_case(emergency=[priority_step(dict(shield,id=24),dict(shield,id=113))])
+        self.a._emergency_profile['step_retries']=0
+        self.s.player_hp=30
+        await batch(0,hit(42))
+        await batch(15,(1131,struct.pack('>hB',24,8)))
+        self.assertEqual(self.items_sent(),[24,113])
+
     async def test_next_shot_repeats_same_list_until_target_leaves(self):
         shield = new_arena_profile()['steps'][0]
         _, batch = self.dual([shield], [dict(shield, id=25)])

@@ -23,6 +23,13 @@ def _values(raw, at):
     return at
 
 
+def _is_reload_boost(raw, start, end):
+    # Buff value 1086, cannon reload stat 3, relative percentage 8.
+    # Hawkins has the same stat but a different magnitude.
+    return any(struct.unpack_from('>HBBh',raw,off) == (1086,3,8,-15)
+               for off in range(start+2,end,6))
+
+
 def _item_stats(raw, at):
     if at + 2 > len(raw):
         return None
@@ -138,6 +145,7 @@ def observations(event, item_ids):
                 end = _values(raw, at + 12)
                 if end:
                     result = ('buff_add', {'id': buff, 'graphics': graphics,
+                                           'reload_boost': _is_reload_boost(raw,at+12,end),
                                            'duration': duration})
                     size = end - at
         elif kind == 1084 and rest >= 10 and direction == 'in':
@@ -145,7 +153,8 @@ def observations(event, item_ids):
             if 0 < buff <= 300 and -1 <= duration <= 100_000_000:
                 end = _values(raw, at + 8)
                 if end:
-                    result = ('buff_change', {'id': buff, 'duration': duration})
+                    result = ('buff_change', {'id': buff, 'duration': duration,
+                                              'reload_boost': _is_reload_boost(raw,at+8,end)})
                     size = end - at
         elif kind == 1085 and rest >= 4 and direction == 'in':
             buff = struct.unpack_from('>h', raw, at + 2)[0]
