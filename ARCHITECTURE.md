@@ -30,14 +30,18 @@ Implemented in the current source:
   unspent options including a formerly distant mine at the next shared window.
   One successful action completes the step. Guard checks concern only those
   three items. A rocket sent over existing effect 7 can also use its hit
-  result. Anonymous hits need matching consumption. Own stun gates all lists.
+  result. Anonymous hits need matching consumption. Own stun pauses selection,
+  including cooldown skips, without resetting the original shared window.
+  Keep processing acknowledgements while stunned. Recheck availability on release.
 - Record visible effect events even when the arena is disabled. Effects 1
   and 6 require explicit removal for guarded controls. Only a known onset
   of effect 1 gives the optional waiting list a ten-second estimated budget.
   Reserve the final shared gap (default 801 ms). A sighting with an already
   active effect has unknown age. Run optional steps without reserving the
   tail until removal. A standalone reactivation renews the estimate without
-  restarting that list. A repeated snapshot does not renew it. The timer
+  restarting that list. A repeated snapshot does not renew it. If removal
+  is still missing after an extra 300 ms, release only the reservation and
+  continue optional work with unknown remaining time. The timer
   does not release a guard. Early removal cancels optional work immediately,
   preserving any already consumed shared interval. Ordinary primary actions
   continue normally until an eligible guarded control actually has to wait.

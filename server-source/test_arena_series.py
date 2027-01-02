@@ -256,15 +256,14 @@ class SeriesTests(unittest.TestCase):
         self.assertFalse(self.advance(3800))
         self.cast(3801, 82)
 
-    def test_personal_cooldown_skips_even_while_stunned_and_guarded(self):
+    def test_own_stun_holds_slot_until_availability_can_be_rechecked(self):
         rocket = dict(new_arena_profile()['steps'][1], delay_ms=0)
-        runner = self.make(counter=True, steps=[rocket])
-        events = self.advance(0, personal_ready_at=60000, own_effects={7}, effects={1: None})
-        self.assertEqual([e['event'] for e in events], ['skip'])
-        self.assertEqual(events[0]['reason'], 'personal_cooldown')
-        self.assertIsNone(runner.deadline)
-        self.assertEqual(self.advance(5000, own_effects={7}), [])
-        self.assertEqual([e['event'] for e in self.advance(5001)], ['counter'])
+        runner = self.make(counter=True,steps=[rocket])
+        self.assertFalse(self.advance(0, personal_ready_at=1000, own_effects={7}, effects={1: None}))
+        self.assertFalse(self.advance(500, missing=True, own_effects={7}))
+        self.assertEqual(runner.index,0)
+        self.assertIsNone(runner.wake_at)
+        self.assertEqual([e['event'] for e in self.advance(3000)], ['counter','cast'])
 
     def test_timeout_does_not_retry_when_inventory_reports_personal_cooldown(self):
         runner = self.make()

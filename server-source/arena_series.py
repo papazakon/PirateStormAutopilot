@@ -436,7 +436,7 @@ class ArenaSeries:
                                 "target": target, "attempt": attempt, "sent_at": sent,
                                 "elapsed_ms": now - sent,
                                 "timeout_ms": self.profile["result_timeout_ms"]})
-            if self.stunned and (self.accepted or self.stun_effect is not None):
+            if self.stunned:
                 return actions
             if self.accepted or self.stun_effect is not None or personal_ready_at > now + .001 or missing:
                 # The impact is unknown. An accepted activation or a known
@@ -466,7 +466,7 @@ class ArenaSeries:
 
         kind, ident, _delay, guard, radius, _opening = self.current
         opening = self.rows[self.index][5]
-        if missing or personal_ready_at > now + .001:
+        if not self.stunned and (missing or personal_ready_at > now + .001):
             return actions + self.skip_current(now, "missing" if missing else "personal_cooldown")
         # Only an otherwise usable control can open the secondary series.
         # During our own stun wait for a fresh distance at release.

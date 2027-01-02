@@ -42,6 +42,7 @@ def _arena_position(route, now):
 class Arena:
     QUIET = 5.0
     MOON_WINDOW_MS = 10000
+    MOON_GRACE_MS = 300
 
     def __init__(self):
         self.players = set()
@@ -272,7 +273,7 @@ class Arena:
             return False
         end = self._moon_ends.get(self.runner.target)
         if self._wait_profile and self.runner.waiting and end is not None:
-            if end - self._reserve_ms() <= moment * 1000 <= end:
+            if end - self._reserve_ms() <= moment * 1000 < end + self.MOON_GRACE_MS:
                 return True
         return self.runner.reserved(moment * 1000)
 
@@ -358,6 +359,12 @@ class Arena:
     def _schedule(self, session):
         runner = self.runner
         due = runner.wake_at if runner and runner.target is not None else None
+        if runner and runner.waiting and self._wait_profile:
+            end = self._moon_ends.get(runner.target)
+            if end is not None:
+                # The reserve must expire even when there is no more traffic.
+                release = end + self.MOON_GRACE_MS
+                due = release if due is None else min(due, release)
         if self._wait_run and self._wait_run.target and self._wait_profile:
             wake = self._wait_run.wake_at
             end = self._moon_ends.get(self._wait_run.target)
@@ -706,6 +713,12 @@ class Arena:
         # releases the main series, even with no reply to a waiting action.
         if self.runner and self.runner.target not in self._moon_ends:
             self._wait_run = self._wait_key = None
+        elif self.runner:
+            end = self._moon_ends[self.runner.target]
+            if end is not None and now * 1000 >= end + self.MOON_GRACE_MS:
+                # Only discard the estimate. Never clear the real effect or
+                # restart pending optional steps without an effect-off event.
+                self._moon_ends[self.runner.target] = None
         await self._drive_steps(session, now, self.runner)
         if not self.runner or self.runner.target is None:
             return

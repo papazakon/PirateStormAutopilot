@@ -443,6 +443,40 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await batch(10249,effect_off(42,1))
         self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
 
+    async def test_moon_overrun_resumes_next_optional_action_not_control(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(shield,dict(shield,id=25,delay_ms=9500))
+        await batch(0,effect_on(42,1),hit(42))
+        await batch(20,(1133,struct.pack('>hi',46,8)))
+        await batch(10299)
+        self.assertTrue(self.a.reserved(self.a.hit_at+10.299))
+        self.assertEqual(len(self.out),1)
+        self.assertAlmostEqual(self.a._wake_key[2],self.a.hit_at*1000+10300)
+        await batch(10301)
+        self.assertFalse(self.a.reserved(self.a.hit_at+10.301))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',n)) for n in (46,25)])
+        self.assertIn(1,self.a.effects[42])
+        await batch(10321,(1133,struct.pack('>hi',25,8)))
+        await batch(12000)
+        self.assertEqual(len(self.out),2)
+        await batch(12001,effect_off(42,1))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
+    async def test_moon_reserve_releases_without_traffic_but_shield_still_blocks(self):
+        self.a.observe([effect_on(42,1)],self.s,time.monotonic()-10.2)
+        batch = self.wait_case(new_arena_profile()['steps'][0])
+        await batch(0,effect_on(42,6),hit(42))
+        self.assertFalse(self.out)
+        for _ in range(100):
+            if self.out:
+                break
+            await asyncio.sleep(.005)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',46))])
+        await batch(1400,effect_off(42,1))
+        self.assertEqual(len(self.out),1)
+        await batch(1500,effect_off(42,6))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
     async def test_no_wait_cast_at_exact_reserved_boundary(self):
         batch = self.wait_case(new_arena_profile()['steps'][0])
         await batch(0, effect_on(42,1),effect_on(7,53),hit(42))
@@ -571,6 +605,33 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.out)
         await batch(1, effect_off(7, 53), effect_on(42, 7), effect_on(7, 1))
         self.assertEqual(self.out, [(1130, struct.pack('>h', 59))])
+
+    async def test_miss_then_own_stun_releases_next_rocket_without_new_gap(self):
+        shield,eagle,shock,_ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[priority_step(eagle,shock),shield])
+        inv={82:{'cooldown_until':time.time()+1}}
+        self.s.automation=SimpleNamespace(groups=SimpleNamespace(inventory=inv),observe=lambda *args,**kwargs:None)
+        await batch(0,hit(42))
+        await batch(30,(1025,struct.pack('>IIBhBiB',7,42,3,59,2,100,2)),effect_on(7,7))
+        await batch(805)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',59))])
+        inv[82]['cooldown_until']=0
+        await batch(3030,effect_off(7,7))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',82)))
+        await batch(3060,effect_on(42,7),effect_on(7,53))
+        await batch(6060,effect_off(7,53))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (59,82,46)])
+
+    async def test_short_stun_does_not_cancel_unelapsed_shared_window(self):
+        shield,eagle,shock,_ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[priority_step(eagle,shock),shield])
+        await batch(0,hit(42))
+        await batch(30,(1025,struct.pack('>IIBhBiB',7,42,3,59,2,100,2)),effect_on(7,7))
+        await batch(200,effect_off(7,7))
+        await batch(800)
+        self.assertEqual(len(self.out),1)
+        await batch(802)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',82)))
 
     async def test_stun_refusal_before_effect_holds_rocket_and_preserves_retry_limit(self):
         rocket = dict(new_arena_profile()['steps'][1], delay_ms=0)
