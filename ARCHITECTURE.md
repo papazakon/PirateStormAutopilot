@@ -6,12 +6,35 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.51` is `2027.01.02.50`.
+The release baseline for `2027.01.02.52` is `2027.01.02.51`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Arena 2027.01.02.52 requires the matching relay for dual triggers and priorities.
+  Keep the original incoming series as series_profile. outgoing_profile is a
+  detached initial copy with no counter. waiting_profile starts empty. Both
+  new triggers default off. First cannon event observed by the relay selects
+  one primary series for that opponent. Changing the inactive list cannot
+  reinterpret a pending result. The counter belongs to incoming only.
+- Each step owns its own delay and a primary action plus optional alternatives.
+  Never move actions between steps. Recheck availability in priority order
+  at each dispatch opportunity. A missing item, personal cooldown or invalid
+  range costs no shared window. Only control items wait for a target effect
+  (59 and 82 use effect 7, mine 119 uses effect 53). After a miss, reconsider
+  unspent options including a formerly distant mine at the next shared window.
+  One successful action completes the step. Guard checks concern only those
+  three items. Own stun always gates every list and counter.
+- Record visible effect events even when the arena is disabled. Effects 1
+  and 6 require explicit removal for guarded controls. Only a known onset
+  of effect 1 gives the optional waiting list a ten-second estimated budget.
+  Reserve the final shared gap (default 801 ms). A sighting with an already
+  active effect has unknown age. Never derive an expiry from it. The timer
+  does not release a guard. Early removal cancels optional work immediately,
+  preserving any already consumed shared interval. Ordinary primary actions
+  continue normally until an eligible guarded control actually has to wait.
 
 - Ballad sidesteps keep their pending response deadline. After confirmation,
   preserve the short lateral leg while allowing independent shots. Manual

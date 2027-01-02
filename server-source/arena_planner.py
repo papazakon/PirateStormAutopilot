@@ -6,7 +6,7 @@ from pathlib import Path
 from tkinter import ttk
 
 if "ArenaSeries" not in globals():
-    from arena_series import ArenaSeries, check_arena_profile, new_arena_profile
+    from arena_series import ArenaSeries, STUN_ITEMS, check_arena_profile, new_arena_profile
 
 
 class ArenaPlanner:
@@ -186,6 +186,7 @@ class ArenaPlanner:
                       radius=radius, outcome=outcome)
         for variable in values.values():
             variable.trace_add("write", self.modified)
+        values["alternatives"] = source.get("alternatives", [])
         return values
 
     def add(self):
@@ -238,6 +239,9 @@ class ArenaPlanner:
                             ("Попал", "Промах", "Отказ", "Нет ответа"), 10),
                 buttons,
             )
+            if self.options[row["action"].get()] not in STUN_ITEMS:
+                widgets[3].configure(state="disabled")
+            widgets[1].bind("<<ComboboxSelected>>", lambda _e:self.render())
             for column, widget in enumerate(widgets):
                 widget.grid(row=index + 1, column=column,
                             sticky="ew" if column == 1 else "", padx=4, pady=4)
@@ -261,6 +265,7 @@ class ArenaPlanner:
                 "delay_ms": int(row["delay"].get()),
                 "guard": row["guard"].get(),
                 "radius": int(radius_text) if radius_text else None,
+                **({"alternatives": row["alternatives"]} if row["alternatives"] else {}),
                 "opening": ("wait" if row["opening"].get() == "Ждать окно" else "skip")
                            if index == 0 else "wait",
             })

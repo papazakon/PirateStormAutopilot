@@ -7,12 +7,12 @@ import time
 from math import hypot, isfinite
 
 if __package__:
-    from .arena_series import ArenaSeries, STUN_EFFECTS, check_arena_profile, new_arena_profile
+    from .arena_series import ArenaSeries, STUN_EFFECTS, STUN_ITEMS, check_arena_profile, new_arena_profile
     from .finisher import ROCKET_IDS
     from .group_controller import ITEM_IDS, ORDER_NAMES, ORDER_NEEDS_TARGET
     from .repair_distance import _position, _route
 else:
-    from arena_series import ArenaSeries, STUN_EFFECTS, check_arena_profile, new_arena_profile
+    from arena_series import ArenaSeries, STUN_EFFECTS, STUN_ITEMS, check_arena_profile, new_arena_profile
     from finisher import ROCKET_IDS
     from group_controller import ITEM_IDS, ORDER_NAMES, ORDER_NEEDS_TARGET
     from repair_distance import _position, _route
@@ -20,7 +20,6 @@ else:
 
 CATALOG = ({('order', ident) for ident in ORDER_NAMES} |
            {('item', ident) for ident in ITEM_IDS})
-HIT_EFFECTS = {82: {7}, 119: {53}}
 # STUNNED is message-specific, not a generic refusal number.
 ITEM_STUNNED = 15
 ATTACK_STUNNED = 16
@@ -42,14 +41,23 @@ def _arena_position(route, now):
 
 class Arena:
     QUIET = 5.0
+    MOON_WINDOW_MS = 10000
 
     def __init__(self):
         self.players = set()
         self.effects = {}
+        self.effect_seen_ms = {}
+        self._moon_ends = {}
+        self._wait_profile = None
+        self._wait_run = self._wait_key = None
+        self._wait_gap_until = 0.0
         self.routes = {}
         self.enabled = False
         self.revision = 0
         self.last_hit = None
+        self._opponent = None
+        self.direction = None
+        self._runners = {}
         self.result = 'off'
         self.action = None
         self.runner = None
@@ -66,8 +74,11 @@ class Arena:
         self._stun_hint_until = 0
         self._stun_released_at = None
         self.last_timeout = None
+        self._rocket_miss = None
 
     def close(self):
+        self._wait_run = self._wait_key = None
+        self._rocket_miss = None
         if self.timer:
             self.timer.cancel()
             self.timer = None
@@ -107,10 +118,32 @@ class Arena:
         if revision <= self.revision:
             return self.status()
         supplied = data.get('series_profile')
+        outgoing = data.get('outgoing_profile')
+        wait_on = data.get('trigger_waiting', False)
+        wait_profile = data.get('waiting_profile')
+        if type(wait_on) is not bool or wait_on and not isinstance(wait_profile, dict):
+            raise ValueError('invalid arena waiting profile')
+        if wait_on and wait_profile.get('steps') != []:
+            wait_profile = check_arena_profile(wait_profile, CATALOG)
+            for step in wait_profile['steps']:
+                for option in (step, *step.get('alternatives', ())):
+                    if (option['kind'], option['id']) in STUN_ITEMS:
+                        raise ValueError('control item in waiting profile')
+                    option['radius'] = None
+            wait_profile.update(counter=False, reserve=False)
+        else:
+            wait_profile = None
+        incoming_on = data.get('trigger_incoming', True)
+        outgoing_on = data.get('trigger_outgoing', False)
+        if type(incoming_on) is not bool or type(outgoing_on) is not bool:
+            raise ValueError('invalid arena trigger')
+        if outgoing_on and not isinstance(outgoing, dict):
+            raise ValueError('missing outgoing profile')
         # Older profiles store the opening action separately in "first".
         # A current empty editor can only switch off an existing sequence.
         if (isinstance(supplied, dict) and supplied.get('steps') == [] and
-                ('first' not in supplied or supplied.get('schema') == 2)):
+                ('first' not in supplied or supplied.get('schema') == 2)
+                and not (outgoing_on and outgoing.get('steps'))):
             if data.get('enabled') is not False:
                 raise ValueError('empty arena sequence')
             self.close()
@@ -118,6 +151,9 @@ class Arena:
             self.revision = revision
             self.result = 'off'
             self.action = self.runner = self.reason = None
+            self._runners = {}
+            self._wait_profile = None
+            self._opponent = self.direction = None
             self.last_hit = self.last_timeout = self.quantity = None
             self.attempt = self.episode = self.delay_ms = self.retries = 0
             return self.status()
@@ -136,22 +172,44 @@ class Arena:
             profile.update(counter=False, step_retries=retries)
         else:
             profile = dict(supplied)
-        profile = check_arena_profile(profile, CATALOG)
         targeted = ({('item', value) for value in ARENA_TARGET_ITEMS} |
                     {('order', value) for value in ORDER_NEEDS_TARGET})
-        for row in profile['steps']:
-            if (row['kind'], row['id']) not in targeted:
-                row['guard'] = False
-                row['radius'] = None
+        runners = {}
+        for side, enabled, config in (('incoming', incoming_on, profile),
+                                      ('outgoing', outgoing_on, outgoing)):
+            if not enabled or (config.get('schema') == 2 and config.get('steps') == []):
+                continue
+            checked = check_arena_profile(config, CATALOG)
+            if side == 'outgoing':
+                checked['counter'] = False
+            for row in (choice for step in checked['steps']
+                        for choice in (step, *step.get('alternatives', ()))):
+                if (row['kind'], row['id']) not in targeted:
+                    row['radius'] = None
+                elif (row['kind'], row['id']) == ('item', 119) and row['radius'] is None:
+                    row['radius'] = 110
+            runners[side] = ArenaSeries(checked, CATALOG, targeted)
 
-        replacement = ArenaSeries(profile, CATALOG, targeted)
-        if (session is not None and self.enabled and data['enabled'] is True
+        # Install both validated profiles together. Only the active side may
+        # update the current episode. Editing the other side cannot restart it.
+        live = session is not None and self.enabled and data['enabled'] is True
+        self._runners = runners
+        if self._wait_run and wait_profile is not None:
+            updated = ArenaSeries(wait_profile, CATALOG)
+            if updated.layout == self._wait_run.layout:
+                self._wait_run.update_settings(updated)
+        if wait_profile is None:
+            self._wait_run = None
+        self._wait_profile = wait_profile
+        replacement = runners.get(self.direction)
+        if (live and replacement is not None
                 and supplied is not None and not self.legacy
                 and self.runner and self.runner.target is not None):
             # Never reinterpret a response for an item as the result of a
             # different item. A changed action list starts on the next hit.
-            if [r[:2] for r in replacement.rows] == [r[:2] for r in self.runner.rows]:
+            if replacement.layout == self.runner.layout:
                 self.runner.update_settings(replacement)
+                self._runners[self.direction] = self.runner
                 self._next_runner = None
             else:
                 self._next_runner = replacement
@@ -166,14 +224,16 @@ class Arena:
         self.delay_ms, self.retries = delay, retries
         self.attempt = self.episode = 0
         self.reason = None
-        self.action = tuple(profile['steps'][0][key] for key in ('kind', 'id'))
-        self.runner = replacement
-        self.enabled = data['enabled'] is True
+        self.runner = next(iter(runners.values()), None)
+        self.action = self.runner.rows[0][:2] if self.runner else None
+        self.enabled = data['enabled'] is True and bool(runners)
         self.single = data.get('single') is not False
         self.players_only = data.get('players_only') is not False
         self.revision = revision
         self.result = 'ready' if self.enabled else 'off'
-        self.last_hit = self.source = None
+        if not live:
+            self.last_hit = self._opponent = self.direction = None
+        self.source = None
         self.last_timeout = None
         return self.status()
 
@@ -188,6 +248,11 @@ class Arena:
             reason=self.reason,
             series_index=(runner.index if runner and runner.target is not None else None),
             series_target=(runner.target if runner else None),
+            series_direction=self.direction,
+            trigger_incoming='incoming' in self._runners,
+            trigger_outgoing='outgoing' in self._runners,
+            trigger_waiting=self._wait_profile is not None,
+            waiting_index=(self._wait_run.index if self._wait_run and self._wait_run.target else None),
             next_sequence_pending=self._next_runner is not None,
             waiting_protection=bool(runner and runner.waiting),
             waiting_stun=bool(runner and runner.stunned),
@@ -203,8 +268,28 @@ class Arena:
 
     def reserved(self, now=None):
         moment = time.monotonic() if now is None else now
-        return bool(self.enabled and self.runner and
-                    self.runner.reserved(moment * 1000))
+        if not self.enabled or not self.runner:
+            return False
+        end = self._moon_ends.get(self.runner.target)
+        if self._wait_profile and self.runner.waiting and end is not None:
+            if end - self._reserve_ms() <= moment * 1000 <= end:
+                return True
+        return self.runner.reserved(moment * 1000)
+
+    def _reserve_ms(self):
+        return max(self.runner.profile['gap_ms'], self._wait_profile['gap_ms'])
+
+    def _waiting_allowed(self, now):
+        main = self.runner
+        if not (main and main.target and main.stun_effect and main.waiting and self._wait_profile):
+            return False
+        end = self._moon_ends.get(main.target)
+        return end is not None and now * 1000 < end - self._reserve_ms()
+
+    def _pending_runner(self):
+        if self._wait_run and self._wait_run.pending is not None:
+            return self._wait_run
+        return self.runner
 
     def other_send(self, session, kind, payload):
         # Manual actions outside the optional reserve remain valid. Their
@@ -240,15 +325,15 @@ class Arena:
     def _effect_snapshot(self, target):
         return dict(self.effects.get(target, {}))
 
-    def _timing(self, session, now, index=None):
+    def _timing(self, session, now, index=None, runner=None):
         groups = getattr(getattr(session, 'automation', None), 'groups', None)
-        runner = self.runner
+        runner = runner or self.runner
         if not groups or not runner or runner.target is None:
             return now * 1000, now * 1000, False
         slot = runner.index if index is None else index
         if not 0 <= slot < len(runner.rows):
             return now * 1000, now * 1000, False
-        kind, ident = runner.rows[slot][:2]
+        kind, ident = (runner.current if slot == runner.index else runner.rows[slot])[:2]
         state = (getattr(groups, 'inventory', {}).get(ident, {}) if kind == 'item'
                  else getattr(groups, 'orders', {}).get(ident, {}))
         wall_now = time.time()
@@ -272,6 +357,11 @@ class Arena:
     def _schedule(self, session):
         runner = self.runner
         due = runner.wake_at if runner and runner.target is not None else None
+        if self._wait_run and self._wait_run.target and self._wait_profile:
+            wake = self._wait_run.wake_at
+            end = self._moon_ends.get(self._wait_run.target)
+            if wake is not None and end is not None and wake < end - self._reserve_ms():
+                due = wake if due is None else min(wake, due)
         key = (self.revision, self.episode, due)
         if self.timer and self._wake_key == key and not self.timer.cancelled():
             return
@@ -306,7 +396,7 @@ class Arena:
         self.timer = handle
 
     def _resolve(self, session, now, result, reason=None):
-        runner = self.runner
+        runner = self._pending_runner()
         if not runner or runner.pending is None:
             return False
         serial, target, slot = runner.pending, runner.target, runner.index
@@ -318,19 +408,20 @@ class Arena:
         self.result = ('retry' if outcome == 'retry' else
                        'refused' if result == 'refused' else 'accepted')
         self._log(session, result, slot=slot, reason=reason, target=target,
+                  waiting_action=runner is self._wait_run,
                   step_action=action, step_attempt=attempt,
                   sent_mono_ms=round(sent, 3) if sent is not None else None,
                   elapsed_ms=round(now * 1000 - sent, 3) if sent is not None else None,
                   outcome=outcome)
-        if runner.target is None:
+        if runner.target is None and runner is self.runner:
             self._finish(session, 'completed', reason=reason)
         return True
 
     def _response(self, session, kind, body, now):
-        runner = self.runner
+        runner = self._pending_runner()
         if not runner or runner.pending is None:
             return False
-        action, ident = runner.rows[runner.index][:2]
+        action, ident = runner.current[:2]
         if action == 'order' and kind == 1580 and len(body) == 5:
             if int.from_bytes(body[:4], 'big') != ident:
                 return False
@@ -362,19 +453,34 @@ class Arena:
             self._stun_hint_until = now * 1000 + timeout
             self._log(session, 'stun_refusal', wait_ms=timeout)
 
-    def _observe_effect(self, session, kind, body, now):
+    def _observe_effect(self, session, kind, body, now, snapshot=False):
         if kind == 1081 and len(body) == 10:
             target, effect = struct.unpack_from('>II', body)
             if 0 < target < 2**31:
-                self.effects.setdefault(target, {})[effect] = None
+                active = self.effects.setdefault(target, {})
+                self.effect_seen_ms.setdefault(target, {}).setdefault(effect, now * 1000)
+                # A sighting can contain an already running effect of unknown age.
+                # Estimate spare time only for a newly observed activation.
+                if effect == 1 and effect not in active and not snapshot:
+                    self._moon_ends[target] = now * 1000 + self.MOON_WINDOW_MS
+                active[effect] = None
                 if target == session.uid and effect in STUN_EFFECTS:
                     self._stun_hint_until = 0
                 runner = self.runner
-                if (runner and runner.pending is not None and target == runner.target and
-                        effect in HIT_EFFECTS.get(runner.rows[runner.index][1], set())):
-                    self._resolve(session, now, 'hit')
+                if runner and target == runner.target:
+                    if runner.pending is not None and effect == runner.stun_effect:
+                        self._resolve(session, now, 'hit')
+                    elif runner.late_stun(target, effect):
+                        self._log(session, 'late_stun', target=target, effect=effect)
         elif kind == 1082 and len(body) == 5:
             target, effect = struct.unpack_from('>IB', body)
+            if effect == 1:
+                self._moon_ends.pop(target, None)
+            seen = self.effect_seen_ms.get(target)
+            if seen is not None:
+                seen.pop(effect, None)
+                if not seen:
+                    self.effect_seen_ms.pop(target, None)
             active = self.effects.get(target)
             if active:
                 active.pop(effect, None)
@@ -387,28 +493,38 @@ class Arena:
 
     def observe(self, records, session, now):
         candidate = None
+        sightings = set()
         for kind, body in records:
+            if kind == 1012 and len(body) >= 4:
+                sightings.add(int.from_bytes(body[:4], 'big'))
             self._movement(session, kind, body, now)
-            self._observe_effect(session, kind, body, now)
-            if kind in (1107, 1271):
+            self._observe_effect(session, kind, body, now, bool(
+                sightings and kind == 1081 and int.from_bytes(body[:4], 'big') in sightings))
+            if kind in (1010, 1107, 1271):
                 if self.source:
                     self._finish(session, 'cancelled', cause='harbor')
                 self.players.clear()
                 self.effects.clear()
+                self.effect_seen_ms.clear()
+                self._moon_ends.clear()
                 self._stun_hint_until = 0
                 self._stun_released_at = None
-                self.last_hit = candidate = None
+                self.last_hit = self._opponent = candidate = None
             elif kind in (1014, 1031) and len(body) >= 4:
                 removed, = struct.unpack_from('>I', body)
                 self.players.discard(removed)
                 self.effects.pop(removed, None)
+                self.effect_seen_ms.pop(removed, None)
+                self._moon_ends.pop(removed, None)
                 if removed == session.uid:
                     self._stun_hint_until = 0
                     self._stun_released_at = None
                     if self.source:
                         self._finish(session, 'cancelled', cause='ship_removed')
                     candidate = None
-                if candidate == removed:
+                if removed in (session.uid, self._opponent):
+                    self._opponent = self.last_hit = None
+                if candidate and removed == candidate[1]:
                     candidate = None
                 if self.source == removed:
                     self._finish(session, 'cancelled', cause='target_removed')
@@ -431,44 +547,89 @@ class Arena:
                 source, target, _attack, ammo, _impact, _hp, flags = struct.unpack(
                     '>IIBhBiB', body)
                 runner = self.runner
-                if runner and runner.shot and source == session.uid and target == runner.target:
+                if (runner and runner.shot and source == session.uid and
+                        target == runner.target and _attack == 0):
                     runner.resolve_counter(now * 1000, runner.shot['serial'], target,
                                            'miss' if flags & 2 else 'hit')
                 if (runner and runner.pending is not None and source == session.uid and
-                        target == runner.target and runner.rows[runner.index][0] == 'item' and
-                        ammo == runner.rows[runner.index][1]):
-                    self._resolve(session, now, 'miss' if flags & 2 else 'hit')
-                if target != session.uid or source == session.uid or not 0 < source < 2**31:
+                        target == runner.target and runner.current[0] == 'item'):
+                    if _attack == 3 and ammo == 0 and flags & 2 and runner.stun_effect == 7:
+                        # The generic rocket result has no item ID. Require
+                        # the matching inventory confirmation on this attempt.
+                        self._rocket_miss = runner.pending
+                    elif ammo == runner.current[1]:
+                        if flags & 2:
+                            self._resolve(session, now, 'miss')
+                        elif runner.stun_effect is not None:
+                            # Damage alone cannot prove application of control.
+                            self._resolve(session, now, 'active')
+                        else:
+                            self._resolve(session, now, 'hit')
+                if _attack != 0 or source == target or session.uid not in (source, target):
                     continue
-                if session.in_harbor is not False or (self.players_only and source not in self.players):
+                side = 'incoming' if target == session.uid else 'outgoing'
+                opponent = source if side == 'incoming' else target
+                if not 0 < opponent < 2**31:
+                    continue
+                if _hp == 0:
+                    if opponent == self._opponent or target == session.uid:
+                        self._opponent = self.last_hit = None
+                        candidate = None
+                    continue
+                if (side == 'outgoing' and runner and runner.target == opponent
+                        and not runner.counter_done):
+                    runner.counter_done = True
+                if not self.enabled or side not in self._runners:
+                    continue
+                if session.in_harbor is not False or (self.players_only and opponent not in self.players):
                     if now - getattr(self, 'last_skip', -10) >= 1:
                         self._log(session, 'skipped', cause='harbor_or_unknown'
                                   if session.in_harbor is not False else 'players_only')
                         self.last_skip = now
                     continue
-                if self.source is None and (self.last_hit is None or now - self.last_hit >= self.QUIET):
-                    candidate = source
+                # First cannon result in wire order wins, including a miss.
+                # The return shot cannot start another series after completion.
+                if (self.source is None and candidate is None
+                        and (self.last_hit is None or now - self.last_hit >= self.QUIET)
+                        and not (self._opponent == opponent and len(self._runners) == 2)):
+                    candidate = (side, opponent)
+                    self._opponent = opponent
+                elif candidate and side == 'outgoing' and candidate[1] == opponent:
+                    self._counter_seen = True
                 self.last_hit = now
+        runner = self.runner
+        if (runner and runner.pending is not None and runner.accepted and
+                self._rocket_miss == runner.pending):
+            self._resolve(session, now, 'miss')
         return candidate
 
     async def react_locked(self, session, records, now):
-        source = self.observe(records, session, now)
+        self._counter_seen = False
+        opening = self.observe(records, session, now)
         if self.source and (session.in_harbor is not False or session.player_hp == 0):
             self._finish(session, 'cancelled', cause='ship_unavailable')
             return
-        if source and self.enabled and self.runner and self.runner.target is None:
+        if opening and self.enabled and self.runner and self.runner.target is None:
+            self.direction, source = opening
+            self.runner = self._runners[self.direction]
+            self.action = self.runner.rows[0][:2]
+            self._rocket_miss = None
+            self.last_timeout = None
             self.source = source
             self.episode += 1
             self.attempt = 0
             self.reason = None
             self.hit_at = now
             self.runner.begin(now * 1000, source)
-            self.result = 'waiting' if self.delay_ms else 'ready'
-            self._log(session, 'started', target=source)
+            self.runner.counter_done = self._counter_seen or self.direction == 'outgoing'
+            self.result = 'waiting' if self.runner.rows[0][2] else 'ready'
+            self._log(session, 'started', target=source, direction=self.direction,
+                      delay_ms=self.runner.rows[0][2])
         if self.runner and self.runner.target is not None:
             await self._drive(session, now)
 
-    async def _send_cast(self, session, event, now):
+    async def _send_cast(self, session, event, now, runner=None):
+        runner = runner or self.runner
         kind, ident = event['action']
         target = event['target']
         targeted = ident in (ARENA_TARGET_ITEMS if kind == 'item' else ORDER_NEEDS_TARGET)
@@ -496,10 +657,13 @@ class Arena:
             return False
         write_mono = result.get('write_mono')
         if type(write_mono) in (int, float) and isfinite(write_mono):
-            self.runner.mark_dispatched(
+            runner.mark_dispatched(
                 event['serial'], target, write_mono * 1000)
             now = write_mono
-        self._log(session, 'sent', slot=event['slot'], target=target,
+        if runner is self._wait_run:
+            self._wait_gap_until = now * 1000 + self._reserve_ms()
+        self._log(session, 'sent', slot=event['slot'], priority=event['priority'], target=target,
+                  waiting_action=runner is self._wait_run,
                   after_hit_ms=round((now - self.hit_at) * 1000, 3))
         return True
 
@@ -520,17 +684,42 @@ class Arena:
         return result.get('ok', False)
 
     async def _drive(self, session, now):
-        runner = self.runner
+        # The estimate limits optional work only. Actual effect removal always
+        # releases the main series, even with no reply to a waiting action.
+        if self.runner and self.runner.target not in self._moon_ends:
+            self._wait_run = self._wait_key = None
+        await self._drive_steps(session, now, self.runner)
+        if not self.runner or self.runner.target is None:
+            return
+        if self._waiting_allowed(now):
+            target = self.runner.target
+            key = (target, self._moon_ends[target])
+            if key != self._wait_key:
+                self._wait_key = key
+                self._wait_run = ArenaSeries(self._wait_profile, CATALOG)
+                self._wait_run.begin(now * 1000, target)
+            if self._wait_run and self._wait_run.target:
+                await self._drive_steps(session, now, self._wait_run)
+        else:
+            self._wait_run = None
+        self._schedule(session)
+
+    async def _drive_steps(self, session, now, runner):
         if not runner or runner.target is None:
             return
         available = (not session.closed and session.in_harbor is False and
                      session.player_hp != 0 and session.last_hp.get(runner.target, 1) != 0)
         was_stunned = runner.stunned
         own_effects = self.effects.get(session.uid, ())
+        runner.refresh_priority(now * 1000)
         cycles = 0
-        while runner.target is not None and cycles <= len(runner.rows) + 2:
+        # Re-read inventory, range and guard for each candidate.
+        limit = 2 * sum(map(len, runner.choices)) + 3
+        while runner.target is not None and cycles < limit:
             cycles += 1
-            global_at, personal_at, missing = self._timing(session, now)
+            global_at, personal_at, missing = self._timing(session, now, runner=runner)
+            if runner is self._wait_run and self.runner.sent is not None:
+                global_at = max(global_at, self.runner.sent + self._reserve_ms())
             previous_pending = runner.pending
             actions = runner.advance(
                 now * 1000,
@@ -538,6 +727,8 @@ class Arena:
                 effects=self._effect_snapshot(runner.target),
                 own_effects=own_effects,
                 stun_hint_until=self._stun_hint_until,
+                shared_until=(max(self._wait_gap_until, global_at) if runner is self._wait_run
+                              else self._wait_gap_until),
                 ammo=True,
                 available=available,
                 ready_at=global_at,
@@ -554,7 +745,7 @@ class Arena:
             for event in actions:
                 name = event['event']
                 if name == 'cast':
-                    if not await self._send_cast(session, event, now):
+                    if not await self._send_cast(session, event, now, runner):
                         return
                 elif name == 'counter':
                     if not await self._send_counter(session, event):
@@ -572,9 +763,11 @@ class Arena:
                     self._log(session, 'series_' + name, **fields)
             # A counter retry can coincide with a step timeout on release.
             # Let that step run in this turn, even if the counter was sent.
-            if runner.pending is not None or (previous_pending is None and any(
+            if runner.pending is not None or (previous_pending is None and all(
                     event['event'] in ('cast', 'counter') for event in actions)):
                 break
+        if runner is not self.runner:
+            return
         if runner.target is None:
             self._finish(session, 'completed')
             return
@@ -585,4 +778,3 @@ class Arena:
             self.result = 'series_wait'
         elif self.result == 'series_wait':
             self.result = 'series_sent' if runner.pending or runner.shot else 'waiting'
-        self._schedule(session)

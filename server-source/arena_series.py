@@ -7,6 +7,7 @@ DEFAULT_RESULT_TIMEOUT_MS = 500
 PROTECTION_EFFECTS = frozenset((1, 6))
 # EffectsProxy.EFFECT_STUN and MINE_FROSTWOLF_STUN on our own ship.
 STUN_EFFECTS = frozenset((7, 53))
+STUN_ITEMS = {("item", 59): 7, ("item", 82): 7, ("item", 119): 53}
 
 
 def _step(kind, ident, delay_ms, guard=False, radius=None, opening="wait"):
@@ -102,7 +103,7 @@ def check_arena_profile(profile, catalog):
     clean = []
     fields = {"kind", "id", "delay_ms", "guard", "radius", "opening"}
     for index, row in enumerate(steps):
-        if type(row) is not dict or set(row) != fields:
+        if type(row) is not dict or set(row) - {"alternatives"} != fields:
             raise ValueError(f"Неверный формат действия · {index + 1}")
         kind, ident = row["kind"], row["id"]
         if kind not in ("item", "order") or type(ident) is not int or (kind, ident) not in catalog:
@@ -117,8 +118,25 @@ def check_arena_profile(profile, catalog):
             raise ValueError("Некорректные параметры действия")
         if radius is not None and (type(radius) is not int or not 1 <= radius <= 10000):
             raise ValueError("Радиус · от 1 до 10000")
-        clean.append(_step(kind, ident, delay, guard, radius,
+        clean.append(_step(kind, ident, delay, guard and (kind, ident) in STUN_ITEMS, radius,
                            opening if index == 0 else "wait"))
+        options = row.get("alternatives", [])
+        if type(options) is not list or len(options) >= len(catalog):
+            raise ValueError("Неверный список вариантов шага")
+        seen = {(kind, ident)}
+        for option in options:
+            if type(option) is not dict or set(option) != {"kind", "id", "guard", "radius"}:
+                raise ValueError("Неверный формат варианта")
+            name, number = option["kind"], option["id"]
+            radius = option["radius"]
+            if (name not in ("item", "order") or type(number) is not int
+                    or (name, number) not in catalog or (name, number) in seen
+                    or type(option["guard"]) is not bool
+                    or radius is not None and (type(radius) is not int or not 1 <= radius <= 10000)):
+                raise ValueError("Неверный или повторяющийся вариант")
+            seen.add((name, number))
+            clean[-1].setdefault("alternatives", []).append(dict(
+                option, guard=option["guard"] and (name, number) in STUN_ITEMS))
     return {key: profile[key] for key in expected - {"steps"}} | {"steps": clean}
 
 
@@ -127,14 +145,21 @@ class ArenaSeries:
 
     def __init__(self, profile, catalog, impact_actions=()):
         self.profile = check_arena_profile(profile, catalog)
-        self.rows = [(row["kind"], row["id"], row["delay_ms"], row["guard"],
-                      row["radius"], row["opening"])
-                     for row in self.profile["steps"]]
+        self.choices = [
+            [(choice["kind"], choice["id"], row["delay_ms"], choice["guard"],
+              choice["radius"], row["opening"])
+             for choice in (row, *row.get("alternatives", ()))]
+            for row in self.profile["steps"]]
+        self.rows = [choices[0] for choices in self.choices]
+        self.layout = tuple(tuple(action[:2] for action in choices) for choices in self.choices)
         self.impact_actions = frozenset(impact_actions)
         self.serial = 0
         self.stop()
 
     def stop(self):
+        self.priority = 0
+        self._spent = set()
+        self._late_stun = None
         self.target = self.pending = self.deadline = None
         self.index = self.tries = 0
         self.started = self.sent = None
@@ -158,7 +183,53 @@ class ArenaSeries:
 
     @property
     def current(self):
-        return self.rows[self.index] if self.target is not None and self.index < len(self.rows) else None
+        if self.target is None or self.index >= len(self.rows):
+            return None
+        return self.choices[self.index][self.priority]
+
+    @property
+    def stun_effect(self):
+        return STUN_ITEMS.get(self.current[:2]) if self.current else None
+
+    def _fallback(self, due, interval, *, rescan=False):
+        """Skip unavailable options now. Recheck unspent ones at a new window."""
+        if rescan:
+            self._spent.add(self.priority)
+        start = 0 if rescan else self.priority + 1
+        candidate = next((i for i in range(start, len(self.choices[self.index]))
+                          if i not in self._spent), None)
+        if candidate is None:
+            return False
+        self.priority = candidate
+        self.pending = self.until = None
+        self.waiting = self.accepted = self.bypass_global_once = False
+        self.tries = 0
+        self.deadline, self.interval = due, interval
+        return True
+
+    def refresh_priority(self, now):
+        # A previous scan may have paused behind a guard or a shared window.
+        # Never revisit an already fired control, or change an in-flight retry.
+        if (self.priority and self.current and self.pending is None and not self.tries
+                and self.deadline is not None and now >= self.deadline):
+            self.priority = next(i for i in range(self.priority + 1) if i not in self._spent)
+
+    def _success(self, sent):
+        following = self.index + 1
+        delay = (max(self.profile["gap_ms"], self.rows[following][2])
+                 if following < len(self.rows) else 0)
+        self._next(sent + delay, "hit")
+
+    def late_stun(self, target, effect):
+        # A delayed effect can cancel a replacement up to its actual dispatch.
+        if self._late_stun is None or self.target != target or self.pending is not None:
+            return False
+        expected, sent = self._late_stun
+        if effect != expected:
+            return False
+        self._late_stun = None
+        self._success(sent)
+        return True
 
     def reserved(self, now):
         if self.stunned or not self.profile["reserve"] or self.deadline is None:
@@ -177,20 +248,24 @@ class ArenaSeries:
     def update_settings(self, replacement):
         """Retain the in-flight action and the time of its original send."""
         self.profile, self.rows = replacement.profile, replacement.rows
+        self.choices = replacement.choices
         if self.pending is not None:
             self.deadline = self.sent + self.profile["result_timeout_ms"]
         elif self.current is not None and not self.tries:
-            if self.index == 0:
-                self.deadline = self.started + self.current[2]
-            elif self.interval:
+            if self.interval:
                 gap = self.profile["gap_ms"]
-                delay = max(gap, self.current[2]) if self.interval == "hit" else gap
+                delay = max(gap, self.rows[self.index][2]) if self.interval == "hit" else gap
                 self.deadline = self.sent + delay
+            elif self.index == 0:
+                self.deadline = self.started + self.rows[0][2]
         # A guard edit can release a wait without another incoming event.
         self.waiting = False
         self.until = None
 
     def _next(self, due, interval=None):
+        self.priority = 0
+        self._spent.clear()
+        self._late_stun = None
         self.interval = interval
         self.pending = None
         self.accepted = False
@@ -229,6 +304,10 @@ class ArenaSeries:
                  "reason": reason, "action": self.current[:2]}
         first = self.index == 0
         actions = [event]
+        if reason in ("radius", "npc", "missing", "personal_cooldown") and self._fallback(
+                now, self.interval):
+            event["replacement"] = self.current[:2]
+            return actions
         if first:
             actions.extend(self._maybe_counter(now, True))
         # Create the counter while the attacker is still retained. If the
@@ -277,7 +356,7 @@ class ArenaSeries:
             return False
         if result not in ("hit", "miss", "refused", "active", "timeout"):
             return False
-        if result == "active" and self.current[:2] in self.impact_actions:
+        if result == "active" and self.stun_effect is not None:
             self.accepted = True
             return "pending"
         sent = self.sent
@@ -288,20 +367,23 @@ class ArenaSeries:
             if self.tries <= self.profile["step_retries"]:
                 self.deadline = now
                 return "retry"
+            self._spent.add(self.priority)
+            if self._fallback(now, None):
+                return "advanced"
             self._next(now)
             self.bypass_global_once = self.target is not None
             return "skipped" if self.target is not None else "done"
         if result == "miss":
-            self._next(sent + self.profile["gap_ms"], "gap")
+            due = sent + self.profile["gap_ms"]
+            if self.stun_effect is None or not self._fallback(due, "gap", rescan=True):
+                self._next(due, "gap")
             return "advanced" if self.target is not None else "done"
-        next_delay = (max(self.profile["gap_ms"], self.rows[self.index + 1][2])
-                      if self.index + 1 < len(self.rows) else 0)
-        self._next(sent + next_delay, "hit")
+        self._success(sent)
         return "advanced" if self.target is not None else "done"
 
     def advance(self, now, *, distance=None, effects=None, ammo=None, available=True,
                 ready_at=0, personal_ready_at=0, missing=False, player=True,
-                own_effects=(), stun_hint_until=0):
+                own_effects=(), stun_hint_until=0, shared_until=0):
         actions = []
         if not available or self.target is None:
             self.stop()
@@ -325,6 +407,10 @@ class ArenaSeries:
                 actions.extend(self.resolve_counter(now, shot["serial"], shot["target"], "refused"))
         if self.target is None or self.deadline is None:
             return actions
+        # A counter is independent of the first control's radius, protection
+        # and delay. Never issue it twice when a different control takes over.
+        if self.index == 0 and self.stun_effect is not None and not self.stunned:
+            actions.extend(self._maybe_counter(now, ammo))
         if self.pending is not None:
             if now < self.deadline:
                 return actions
@@ -338,29 +424,43 @@ class ArenaSeries:
                                 "target": target, "attempt": attempt, "sent_at": sent,
                                 "elapsed_ms": now - sent,
                                 "timeout_ms": self.profile["result_timeout_ms"]})
-            if self.stunned and self.accepted:
+            if self.stunned and (self.accepted or self.stun_effect is not None):
                 return actions
-            if self.accepted or personal_ready_at > now + .001 or missing:
+            if self.accepted or self.stun_effect is not None or personal_ready_at > now + .001 or missing:
                 # The impact is unknown. An accepted activation or a known
                 # personal cooldown must not generate a second consumption.
                 # Preserve the shared window from the actual accepted write.
-                due = max(now, sent + self.profile["gap_ms"]) if self.accepted else now
+                interval = "gap" if self.accepted or self.stun_effect else None
+                due = max(now, sent + self.profile["gap_ms"]) if interval else now
                 self._timed_out.discard(serial)
                 self.pending = None
                 reason = ("personal_cooldown" if personal_ready_at > now + .001
-                          else "missing" if missing else "activation_confirmed")
+                          else "missing" if missing else "activation_confirmed"
+                          if self.accepted else "stun_unconfirmed")
                 actions.append({"event": "skip", "at": now, "slot": slot,
                                 "reason": reason, "action": self.current[:2]})
-                self._next(due, "gap" if self.accepted else None)
+                previous = (self.stun_effect, sent) if self.stun_effect else None
+                if self.stun_effect is not None and self._fallback(due, interval, rescan=True):
+                    self._late_stun = previous
+                    actions[-1]["replacement"] = self.current[:2]
+                else:
+                    self._next(due, interval)
             elif not self.stunned:
                 self.resolve(now, serial, target, "timeout")
             return actions
         if now < self.deadline:
             return actions
 
-        kind, ident, _delay, guard, radius, opening = self.current
+        kind, ident, _delay, guard, radius, _opening = self.current
+        opening = self.rows[self.index][5]
         if missing or personal_ready_at > now + .001:
             return actions + self.skip_current(now, "missing" if missing else "personal_cooldown")
+        # Only an otherwise usable control can open the secondary series.
+        # During our own stun wait for a fresh distance at release.
+        if (not self.stunned and radius is not None
+                and (not player or type(distance) not in (int, float)
+                     or not isfinite(distance) or not 0 <= distance <= radius)):
+            return actions + self.skip_current(now, "radius" if player else "npc")
         active = [] if effects is not None else [None]
         if guard and effects is not None:
             for effect in PROTECTION_EFFECTS.intersection(effects):
@@ -373,23 +473,24 @@ class ArenaSeries:
         self.until = max(active) if self.waiting and None not in active else None
         if self.stunned or self.waiting:
             return actions
+        if shared_until > now + .001:
+            self.deadline = shared_until
+            return actions
         if ready_at > now + .001 and not self.bypass_global_once:
             # Opening policy only decides whether to start the first action.
             # A refusal does not turn its retry into a new opening decision.
-            if self.index == 0 and self.tries == 0 and opening == "skip":
+            if self.index == 0 and self.tries == 0 and self.interval is None and opening == "skip":
                 return actions + self.skip_current(now, "global_cooldown")
             self.deadline = max(self.deadline, ready_at)
             return actions
-        if radius is not None and (not player or type(distance) not in (int, float)
-                                   or not isfinite(distance) or not 0 <= distance <= radius):
-            return actions + self.skip_current(now, "radius" if player else "npc")
-
         self.serial += 1
+        self._late_stun = None
         self.bypass_global_once = False
         self.pending, self.sent = self.serial, now
         self.deadline = now + self.profile["result_timeout_ms"]
         self.tries += 1
         actions.append({"event": "cast", "at": now, "slot": self.index,
+                        "priority": self.priority + 1,
                         "action": (kind, ident), "serial": self.serial,
                         "target": self.target, "attempt": self.tries})
         if self.index == 0:

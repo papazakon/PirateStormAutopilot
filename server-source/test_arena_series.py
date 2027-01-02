@@ -43,6 +43,125 @@ class SeriesTests(unittest.TestCase):
         self.assertTrue(self.runner.resolve(now, event["serial"], 123, result))
         return event
 
+    @staticmethod
+    def slot(*items, delay=0):
+        return dict(items[0], delay_ms=delay, alternatives=[
+            {k: item[k] for k in ('kind', 'id', 'guard', 'radius')} for item in items[1:]])
+
+    def test_two_misses_keep_ordinary_actions_and_reset_next_run(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        order = dict(shield, kind='order', id=1, delay_ms=900)
+        runner = self.make(steps=[self.slot(eagle, shock, mine), order, shield])
+        self.cast(0, 59, 'miss')
+        self.assertEqual(self.advance(800), [])
+        self.assertEqual(self.cast(801, 82, 'miss')['priority'], 2)
+        self.assertEqual(self.cast(1602, 119)['priority'], 3)
+        self.assertEqual(self.advance(2501), [])
+        self.cast(2502, 1)
+        self.cast(3303, 46)
+        self.assertIsNone(runner.target)
+        runner.begin(6000, 123)
+        self.cast(6000, 59)
+
+    def test_mine_reenters_at_first_priority_after_rocket_miss(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        control = self.slot(mine, eagle, shock)
+        runner = self.make(steps=[control, shield, control])
+        event = self.advance(0, distance=639)[0]
+        self.assertEqual(event['replacement'], ('item', 59))
+        self.assertEqual(self.cast(0, 59, 'miss', distance=639)['priority'], 2)
+        self.assertFalse(self.advance(800, distance=90))
+        self.assertEqual(self.cast(801, 119, distance=110)['priority'], 1)
+        self.assertEqual(runner.deadline, 1602)
+        self.cast(1602, 46)
+        self.advance(2403, personal_ready_at=10000)
+        self.advance(2403, personal_ready_at=10000)
+        self.cast(2403, 82)
+
+    def test_distant_mine_two_misses_then_next_slot_at_shared_window(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        self.make(steps=[self.slot(mine, eagle, shock), shield])
+        for now, expected in ((0,59), (801,82)):
+            self.assertEqual(self.advance(now, distance=111)[0]['reason'], 'radius')
+            self.cast(now, expected, 'miss', distance=111)
+        self.advance(1602, distance=111)
+        self.cast(1602, 46)
+
+    def test_missing_and_cooldown_do_not_consume_window(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        order = dict(shield, kind='order', id=1, guard=True)
+        runner = self.make(steps=[self.slot(shield, mine, order), eagle])
+        self.advance(0, personal_ready_at=10000)
+        self.advance(0, missing=True)
+        self.assertFalse(self.advance(0, own_effects={7}))
+        self.cast(50, 1, effects={1: None,6: None})
+        self.assertEqual(runner.index, 1)
+        self.assertEqual(runner.priority, 0)
+        self.cast(851, 59)
+
+    def test_normal_rocket_quantity_is_success_without_effect(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        normal = dict(eagle, id=7)
+        runner = self.make(steps=[self.slot(normal, eagle),shield])
+        self.cast(0, 7, 'active', effects={1: None})
+        self.assertEqual(runner.index,1)
+        self.cast(801,46)
+
+    def test_promoted_item_obeys_own_cooldown_and_protection_and_live_edit(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        runner = self.make(steps=[self.slot(mine, eagle, shock), shield])
+        self.advance(0, distance=None)
+        self.assertEqual(self.advance(0, personal_ready_at=10000)[0]['replacement'], ('item',82))
+        runner.update_settings(ArenaSeries(self.profile, CAT, IMPACT))
+        self.assertEqual(self.advance(0, effects={1: None}), [])
+        self.assertEqual(self.advance(50, own_effects={7}), [])
+        self.cast(70, 82)
+        self.cast(871, 46)
+
+    def test_no_response_promotes_once_and_late_effect_cancels_substitute(self):
+        shield, eagle, shock, _ = new_arena_profile()['steps']
+        runner = self.make(steps=[self.slot(eagle, shock), shield, shock])
+        self.advance(0)
+        self.advance(500)
+        self.assertEqual(runner.current[:2], ('item', 82))
+        self.assertFalse(runner.late_stun(456, 7))
+        self.assertFalse(runner.late_stun(123, 53))
+        self.assertTrue(runner.late_stun(123, 7))
+        self.assertFalse(runner.late_stun(123, 7))
+        self.cast(801, 46)
+        self.cast(3801, 82)
+
+    def test_invalid_priorities_and_no_implicit_cross_slot_promotion(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        with self.assertRaises(ValueError):
+            self.make(steps=[self.slot(eagle, eagle)])
+        self.make(steps=[dict(mine, delay_ms=0),shield,eagle])
+        self.advance(0, distance=111)
+        self.cast(0,46)
+        self.cast(801,59)
+
+    def test_refused_variant_cannot_reappear_on_refresh(self):
+        shield, eagle, shock, _ = new_arena_profile()['steps']
+        runner = self.make(steps=[self.slot(shield,eagle,shock)],step_retries=0)
+        self.cast(0,46,'refused')
+        runner.refresh_priority(5)
+        self.cast(5,59)
+        self.assertIsNone(runner.target)
+
+    def test_generic_skip_multiple_slots_and_recheck_same_options_later(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        options = self.slot(mine,eagle,shock,delay=801)
+        plain = self.slot(dict(shield,kind='order',id=1),shield)
+        runner = self.make(steps=[options,plain,options])
+        for kwargs in (dict(distance=150),dict(personal_ready_at=10000),dict(missing=True)):
+            self.assertEqual(self.advance(801, effects={1: None}, **kwargs)[0]['event'],'skip')
+        self.advance(801, missing=True, effects={1:None})
+        self.cast(801,46,effects={1:None})
+        self.assertEqual(runner.index,2)
+        self.assertFalse(self.advance(1602,distance=80,effects={1:None}))
+        self.assertTrue(runner.waiting)
+        self.cast(1700,119,distance=80)
+
     def test_default_profile_is_complete_schema_two(self):
         profile = new_arena_profile()
         self.assertEqual(profile["schema"], 2)

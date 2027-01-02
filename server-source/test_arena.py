@@ -22,6 +22,11 @@ class Sink:
         await asyncio.sleep(0)
 
 
+def priority_step(first, *rest, delay=0):
+    return dict(first, delay_ms=delay, alternatives=[
+        {key: row[key] for key in ('kind','id','guard','radius')} for row in rest])
+
+
 def hit(uid, target=7):
     return 1025, struct.pack('>IIBhBiB', uid, target, 0, 0, 2, 95, 0)
 
@@ -301,6 +306,199 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
 
         return batch
 
+    def dual(self, incoming, outgoing, **fields):
+        data = self.series_config(steps=incoming)
+        data.update(single=False, trigger_incoming=True, trigger_outgoing=True,
+                    outgoing_profile=dict(new_arena_profile(), steps=outgoing, counter=True))
+        data.update(fields)
+        self.addCleanup(self.a.close)
+        self.s.selected = 42
+        self.a.configure(data)
+        base = time.monotonic()
+        clock = [base]
+        self.s.command_gateway.monotonic_clock = lambda:clock[0]
+        async def batch(ms, *records):
+            clock[0] = base + ms / 1000
+            await self.a.react_locked(self.s, records, clock[0])
+        return data, batch
+
+    async def test_first_shot_wins_in_both_directions_even_after_completion(self):
+        shield = new_arena_profile()['steps'][0]
+        data, batch = self.dual([shield], [dict(shield, id=25)])
+        await batch(0, hit(7,42), hit(42))
+        self.assertEqual(self.a.direction, 'outgoing')
+        await batch(50, (1133, struct.pack('>hi',25,8)))
+        await batch(6100, hit(42))
+        self.assertEqual(self.out, [(1130,struct.pack('>h',25))])
+        await batch(6300, (1014,struct.pack('>I',42)))
+        await batch(6301, hit(42), hit(7,42))
+        self.assertEqual(self.a.direction, 'incoming')
+        self.assertEqual(self.out[-1], (1130,struct.pack('>h',46)))
+        self.assertEqual(self.a.episode, 2)
+
+    async def test_own_trigger_ignores_rocket_and_dead_target_and_can_run_alone(self):
+        shield = new_arena_profile()['steps'][0]
+        _, batch = self.dual([], [dict(shield,id=25)], trigger_incoming=False)
+        await batch(0, hit(42), (1025,struct.pack('>IIBhBiB',7,42,3,0,1,100,0)))
+        await batch(5, (1025,struct.pack('>IIBhBiB',7,42,0,3,2,0,4)))
+        self.assertFalse(self.out)
+        await batch(6,hit(7,42))
+        self.assertEqual(self.out, [(1130,struct.pack('>h',25))])
+
+    async def test_active_outgoing_profile_survives_incoming_edit(self):
+        shield, eagle, shock, _ = new_arena_profile()['steps']
+        data, batch = self.dual([shield], [priority_step(eagle, shock), shield])
+        await batch(0, hit(7,42))
+        original = self.a.runner.pending
+        data['series_profile']['steps'] = [dict(shield,id=25)]
+        self.a.configure(dict(data,revision=2),session=self.s)
+        self.assertEqual(original,self.a.runner.pending)
+        await batch(50, effect_on(42,7))
+        await batch(802, hit(42))
+        self.assertEqual(self.out, [(1130,struct.pack('>h',i)) for i in (59,46)])
+
+    async def test_counter_breaks_shield_before_control_and_uses_actual_release(self):
+        _, eagle, shock, mine = new_arena_profile()['steps']
+        self.a.players.add(42)
+        self.a.routes = {7:(0,0,[(0,0,0)]),42:(0,0,[(123,0,0)])}
+        batch = self.stun_case(counter=True,steps=[priority_step(mine,eagle,shock,delay=1)])
+        await batch(0, effect_on(42,6), hit(42))
+        self.assertEqual(self.out, [(1023,b'')])
+        await batch(6, hit(7,42))
+        await batch(73)
+        self.assertEqual(self.out, [(1023,b'')])
+        await batch(74,effect_off(42,6))
+        self.assertEqual(self.out, [(1023,b''),(1130,struct.pack('>h',59))])
+        await batch(81,(1025,struct.pack('>IIBhBiB',7,42,3,0,0,100,2)))
+        await batch(220,(1133,struct.pack('>hi',59,3)))
+        self.a.routes[42]=(0,0,[(98,0,0)])
+        await batch(874)
+        self.assertEqual(len(self.out),2)
+        await batch(876)
+        self.assertEqual(self.out[-1], (1130,struct.pack('>h',119)))
+        await batch(880, effect_on(42,7))
+        self.assertIsNotNone(self.a.runner.pending)
+        await batch(890, effect_on(42,53))
+        self.assertEqual(self.a.result,'completed')
+
+    async def test_guard_does_not_apply_to_targeted_order_or_plain_rocket(self):
+        _, eagle, _, _ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[dict(eagle,kind='order',id=4,delay_ms=0),dict(eagle,id=7)])
+        await batch(0, hit(42), effect_on(42,1), effect_on(7,53))
+        self.assertFalse(self.out)
+        await batch(100, effect_off(7,53))
+        self.assertEqual(self.out[-1], (1579,struct.pack('>i',4)))
+        await batch(120,(1580,struct.pack('>iB',4,0)))
+        await batch(902)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',7)))
+
+    def wait_case(self, *steps):
+        shield, eagle, _, _ = new_arena_profile()['steps']
+        _, batch = self.dual([dict(eagle,delay_ms=0)], [shield], trigger_waiting=True,
+                             waiting_profile=dict(new_arena_profile(),steps=list(steps)))
+        return batch
+
+    async def test_unavailable_controls_do_not_divert_to_wait_series(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        self.a.players.add(42)
+        self.a.routes = {7:(0,0,[(0,0,0)]),42:(0,0,[(123,0,0)])}
+        self.s.automation = SimpleNamespace(groups=SimpleNamespace(inventory={
+            59:{'cooldown_until':time.time()+60},82:{'qty':0}}),observe=lambda *a,**k:None)
+        _, batch = self.dual([priority_step(mine, eagle, shock),dict(shield,id=62)],
+                              [shield], trigger_waiting=True,
+                              waiting_profile=dict(new_arena_profile(),steps=[dict(shield,id=24)]))
+        await batch(0, effect_on(42,1),hit(42))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',62))])
+        self.assertIsNone(self.a._wait_run)
+
+    async def test_moon_during_regular_buff_waits_for_first_guarded_control(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        main = [dict(shield,id=62),dict(shield,id=25),priority_step(mine,eagle,shock,delay=801)]
+        _, batch = self.dual(main, [shield], trigger_waiting=True,
+                             waiting_profile=dict(new_arena_profile(),steps=[dict(shield,id=24)]))
+        await batch(0, effect_on(42,1),hit(42))
+        await batch(30,(1133,struct.pack('>hi',62,9)))
+        await batch(802)
+        await batch(850,(1133,struct.pack('>hi',25,9)))
+        await batch(1604)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (62,25,24)])
+        await batch(1610,(1133,struct.pack('>hi',24,9)))
+        await batch(3000,effect_off(42,1))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
+    async def test_wait_series_uses_spare_time_only_and_releases_on_actual_event(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(priority_step(dict(shield,id=24),dict(shield,id=113)),shield)
+        self.s.automation = SimpleNamespace(groups=SimpleNamespace(
+            inventory={24:{'cooldown_until':time.time()+60}}), observe=lambda *a,**k:None)
+        await batch(0, effect_on(42,1), effect_on(7,7), hit(42))
+        self.assertFalse(self.out)
+        await batch(9100, effect_off(7,7), effect_on(7,1))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',113))])
+        await batch(9150, (1133,struct.pack('>hi',113,9)))
+        self.assertTrue(self.a.reserved(self.a.hit_at+9.3))
+        await batch(9902)
+        await batch(10010)
+        self.assertEqual(len(self.out),1)
+        await batch(10249,effect_off(42,1))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
+    async def test_no_wait_cast_at_exact_reserved_boundary(self):
+        batch = self.wait_case(new_arena_profile()['steps'][0])
+        await batch(0, effect_on(42,1),effect_on(7,53),hit(42))
+        await batch(9199,effect_off(7,53))
+        self.assertFalse(self.out)
+        await batch(10000,effect_off(42,1))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',59))])
+
+    async def test_early_release_abandons_wait_list_but_honors_shared_gap(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(shield,dict(shield,id=25))
+        await batch(0, effect_on(42,1),hit(42))
+        await batch(80,effect_off(42,1))
+        self.assertIsNotNone(self.a.timer)
+        await batch(90,(1133,struct.pack('>hi',46,8)))
+        await batch(800)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',46))])
+        await batch(802)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
+    async def test_shield_and_unknown_age_do_not_start_wait_actions(self):
+        batch = self.wait_case(new_arena_profile()['steps'][0])
+        await batch(0, effect_on(42,6), hit(42))
+        await batch(300, entity(42,True),effect_on(42,1),effect_off(42,6))
+        await batch(500)
+        self.assertFalse(self.out)
+        await batch(600,effect_off(42,1))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',59))])
+
+    async def test_preexisting_effects_keep_original_age_across_enable_and_repeats(self):
+        t = time.monotonic()
+        self.a.observe([effect_on(42,1),effect_on(44,7)],self.s,t-9.5)
+        batch = self.wait_case(new_arena_profile()['steps'][0])
+        await batch(0, effect_on(42,1),hit(42))
+        self.assertFalse(self.out)
+        self.assertAlmostEqual(self.a.effect_seen_ms[42][1],(t-9.5)*1000)
+        self.assertIn(7,self.a.effects[44])
+        await batch(100,(1014,struct.pack('>I',44)))
+        self.assertNotIn(44,self.a.effect_seen_ms)
+        await batch(500,effect_off(42,1))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',59))])
+
+    async def test_wait_stun_pauses_next_action_and_does_not_restart_the_list(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(shield,dict(shield,id=25))
+        await batch(0,effect_on(42,1),hit(42))
+        await batch(20,(1133,struct.pack('>hi',46,7)),effect_on(7,7))
+        await batch(811)
+        self.assertEqual(len(self.out),1)
+        await batch(3000,effect_off(7,7))
+        await batch(3060,(1133,struct.pack('>hi',25,5)))
+        await batch(5600)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (46,25)])
+        await batch(6000,effect_off(42,1))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
     async def test_stun_before_enable_gates_unguarded_shield_and_counter(self):
         self.a.observe([effect_on(7, 7)], self.s, time.monotonic())
         batch = self.stun_case(counter=True, reserve=True)
@@ -512,6 +710,53 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.a.status()['waiting_stun'])
         self.assertIsNone(self.a.timer)
 
+    async def test_stun_effect_before_quantity_confirms_eagle_and_skips_distant_mine(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        self.a.players.add(42)
+        self.a.routes = {7: (0, 0, [(0, 0, 0)]), 42: (0, 0, [(639, 0, 0)])}
+        batch = self.stun_case(steps=[shield, priority_step(mine, eagle, shock, delay=801),
+                                      dict(shield, id=62, delay_ms=801),
+                                      dict(shield, id=25, delay_ms=801), eagle, shock])
+        await batch(0, hit(42))
+        await batch(221, (1133, struct.pack('>hi', 46, 8)), effect_on(42, 1))
+        await batch(10222, effect_off(42, 1))
+        self.assertEqual(self.out, [(1130, struct.pack('>h', n)) for n in (46, 59)])
+        await batch(10229, (1025, struct.pack('>IIBhBiB', 7, 42, 3, 0, 1, 100, 0)))
+        await batch(10421, effect_on(42, 7), (1133, struct.pack('>hi', 59, 8)))
+        await batch(10723)
+        self.assertIsNone(self.a.last_timeout)
+        self.assertEqual(self.a.runner.current[:2], ('item', 62))
+        await batch(11024)
+        self.assertEqual(self.out[-1], (1130, struct.pack('>h', 62)))
+
+    async def test_generic_miss_requires_correct_target_and_accepted_item(self):
+        shield, eagle, shock, _ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[priority_step(shock, eagle), shield, eagle], counter=True)
+        await batch(0, hit(42))
+        missile = (1025, struct.pack('>IIBhBiB', 7, 42, 3, 0, 0, 100, 2))
+        await batch(7, missile)
+        self.assertIsNotNone(self.a.runner.shot)
+        self.assertIsNotNone(self.a.runner.pending)
+        await batch(190, (1133, struct.pack('>hi', 82, 8)), hit(7, 42))
+        self.assertEqual(self.a.runner.current[:2], ('item', 59))
+        await batch(802)
+        self.assertEqual(self.out[-1], (1130, struct.pack('>h', 59)))
+        await batch(850, (1133, struct.pack('>hi', 59, 7)),
+                    (1025, struct.pack('>IIBhBiB', 7, 43, 3, 0, 0, 100, 2)))
+        self.assertIsNotNone(self.a.runner.pending)
+        await batch(900, effect_on(42, 7))
+        self.assertEqual(self.a.runner.current[:2], ('item', 46))
+        self.assertIsNone(self.a.last_timeout)
+
+    async def test_impact_without_effect_does_not_count_as_stun(self):
+        shield, eagle, shock, _ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[priority_step(eagle, shock), shield, shock])
+        await batch(0, hit(42))
+        await batch(20, (1025, struct.pack('>IIBhBiB', 7, 42, 3, 59, 2, 100, 0)))
+        await batch(501, effect_on(43, 7))
+        await batch(802)
+        self.assertEqual(self.out, [(1130, struct.pack('>h', n)) for n in (59, 82)])
+
     async def test_series_timeline_uses_confirmed_hits(self):
         groups = SimpleNamespace(inventory={46:{'qty':10},59:{'qty':20},82:{'qty':30}},
                                  item_global_until=0,server_global_until=0)
@@ -532,6 +777,8 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await self.a.react_locked(self.s,[(1133,struct.pack('>hi',59,19))],t+.805)
         outgoing=(1025,struct.pack('>IIBhBiB',7,42,0,59,2,100,0))
         await self.a.react_locked(self.s,[outgoing],t+.81)
+        self.assertIsNotNone(self.a.runner.pending)
+        await self.a.react_locked(self.s,[effect_on(42,7)],t+.82)
         before=sum(1 for row in self.out if row==(1130,struct.pack('>h',82)))
         await self.a.react_locked(self.s,[],t+3.799)
         self.assertEqual(sum(1 for row in self.out if row==(1130,struct.pack('>h',82))),before)
