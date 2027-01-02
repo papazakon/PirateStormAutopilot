@@ -146,6 +146,41 @@ def pickup_before_intercept(pos, pickup, target, turn_at, attack_range,
     return max(0., path - 36) + gap <= direct + allowance
 
 
+class MotionBudget:
+    """Track all stationary time, including failed moves, across one attempt."""
+
+    def __init__(self):
+        self.started = self.last = self.moving_until = None
+        self.stopped = 0.
+
+    def observe(self, now, move):
+        if self.started is None:
+            self.started = self.last = self.moving_until = now
+        if now < self.last:
+            return
+        finish = now
+        if move and len(move[0]) > 1 and move[2] > 0 and move[0][0] != move[0][-1]:
+            _, began, ms = move
+            finish = began + ms / 1000.
+            # A late confirmation may cover time already counted as stopped.
+            if began < self.last and finish > self.moving_until:
+                credit = min(self.last, finish) - max(self.moving_until, began, self.started)
+                self.stopped = max(0., self.stopped - max(0., credit))
+        else:
+            began = now
+        prior_end = min(now, self.moving_until)
+        self.stopped += max(0., min(now, began) - max(self.last, prior_end))
+        self.stopped += max(0., now - max(self.last, prior_end, finish, began))
+        self.moving_until = finish if move else min(self.moving_until, now)
+        self.last = now
+
+    def allows(self, duration, percent):
+        if percent >= 100:
+            return True
+        elapsed = self.last - self.started if self.started is not None else 0.
+        return (self.stopped + duration) * 100 <= percent * (elapsed + duration)
+
+
 class EdgeCoverage:
     """Track visited shoreline sectors. A sector is never a confirmed chest."""
 
@@ -154,11 +189,16 @@ class EdgeCoverage:
         self.points = ()
         self.observed = {}
         self.next_check = 0.
+        self.cells = ()
+        self.visits = {}
+        self.bias = (0., 0.)
 
-    def observe(self, size, pos, now):
+    def observe(self, size, pos, now, wave=0):
         if self.size != size:
             self.__init__()
             self.size = size
+            self.cells = tuple((size[0] * (x + .5) / 8, size[1] * (y + .5) / 8)
+                               for x in range(8) for y in range(8))
             # Four sample points along each side, short of the map boundary.
             self.points = tuple((size[0] * x, size[1] * y)
                                 for edge in (.075, .925)
@@ -170,6 +210,24 @@ class EdgeCoverage:
         for i, point in enumerate(self.points):
             if math.dist(pos, point) <= 900:
                 self.observed[i] = now
+        # A new wave replenishes observed areas too. Unseen sectors have
+        # more potential drops, not a guaranteed number of chests.
+        dx = dy = total = 0.
+        for i, point in enumerate(self.cells):
+            if math.dist(pos, point) <= 825:
+                self.visits[i] = (wave, now)
+            last_wave, stamp = self.visits.get(i, (0, now))
+            age = max(0, wave - last_wave) + min(1., (now - stamp) / 45.)
+            dx += age * (point[0] / size[0] - .5)
+            dy += age * (point[1] / size[1] - .5)
+            total += age
+        self.bias = (dx / max(1., total), dy / max(1., total))
+
+    def potential(self, pos, point):
+        """Signed preference for real pickup routes toward less swept water."""
+        dx, dy = point[0] - pos[0], point[1] - pos[1]
+        score = 6 * (dx * self.bias[0] + dy * self.bias[1]) / max(350., math.hypot(dx, dy))
+        return max(-1., min(1., score))
 
     def discovery(self, pickup, now):
         """Bounded tie-breaker for actual pickups that reveal unvisited areas."""

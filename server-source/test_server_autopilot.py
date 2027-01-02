@@ -174,6 +174,48 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(planner.decide(world, 1.0), ())
 
 
+class NavigationBudgetTests(unittest.TestCase):
+    def test_confirmed_motion_credits_late_ack_once_and_counts_forced_stops(self):
+        from ballad_tactics import MotionBudget
+        budget = MotionBudget()
+        budget.observe(0., None)
+        budget.observe(1.2, None)
+        leg = ([(0, 0), (600, 0)], 1., 2000)
+        budget.observe(1.25, leg)
+        budget.observe(2., leg)
+        self.assertAlmostEqual(budget.stopped, 1.)
+        budget.observe(3.35, leg)
+        budget.observe(3.75, None)
+        self.assertAlmostEqual(budget.stopped, 1.75)
+        self.assertFalse(budget.allows(.5, 5))
+        budget.observe(48., ([(600, 0), (4200, 0)], 3.75, 45000))
+        self.assertTrue(budget.allows(.5, 5))
+        self.assertFalse(budget.allows(1., 5))
+
+    def test_no_motion_credit_after_interruption_or_for_zero_length(self):
+        from ballad_tactics import MotionBudget
+        budget = MotionBudget()
+        budget.observe(0., ([(0, 0), (100, 0)], 0., 5000))
+        budget.observe(.2, None)
+        budget.observe(.6, ([(50, 0), (50, 0)], .4, 800))
+        budget.observe(1.2, None)
+        self.assertAlmostEqual(budget.stopped, 1.)
+
+    def test_prior_waves_bias_unvisited_half_but_never_manufacture_loot(self):
+        from ballad_tactics import EdgeCoverage
+        coverage = EdgeCoverage()
+        pos = (2400, 2400)
+        for wave in range(1, 6):
+            for i in range(8):
+                coverage.observe((4800, 4800), (300 + i*600, 3600), wave*10+i, wave)
+        coverage.observe((4800, 4800), pos, 65, 6)
+        self.assertGreater(coverage.potential(pos, (2400, 1800)), 0.)
+        self.assertLess(coverage.potential(pos, (2400, 3000)), 0.)
+        self.assertLessEqual(len(coverage.visits), 64)
+        coverage.observe((4000, 4000), (2000, 2000), 70, 1)
+        self.assertAlmostEqual(coverage.potential((2000, 2000), (2000, 1000)), 0.)
+
+
 class PlannerTests(unittest.TestCase):
     def world(self):
         world = AutopilotWorld(5)
@@ -200,6 +242,70 @@ class PlannerTests(unittest.TestCase):
             path = [(3100, 2400), (destination, 2400)]
             world.apply(1015, move_body(9, path, 3000), .1)
         return planner, world
+
+    def test_collect_compatible_loot_during_reaction_without_early_attack(self):
+        world = self.world()
+        world.wave = 9
+        world.npcs[7].x = 2950
+        world.chests[101] = (2610, 2450, 0.)
+        planner = AutopilotPlanner(settings(target_acquire_ms=[600, 600]), random.Random(4))
+        move, = planner.decide(world, 0.)
+        self.assertEqual((move.reason, move.target), ('chest', 101))
+        planner.mark_dispatched(move, 0.)
+        confirm_move(world, move, .1, 1200)
+        self.assertFalse(any(c.kind == 'attack' for c in planner.decide(world, .59)))
+        self.assertTrue(any(c.kind == 'attack' for c in planner.decide(world, .6)))
+
+    def test_attempt_resets_idle_budget_but_wave_and_config_do_not(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings(map_ready_ms=[1000, 1000]))
+        planner.decide(world, 0.)
+        planner.decide(world, .5)
+        world.sync_map(13, (4800, 4800), 2)
+        planner.decide(world, 1.)
+        self.assertAlmostEqual(planner.motion.stopped, 1.)
+        planner.configure(settings())
+        self.assertAlmostEqual(planner.motion.stopped, 1.)
+        world.reset(13, (4800, 4800), 1)
+        world.position_value = (2100, 2100)
+        planner.decide(world, 1.5)
+        self.assertEqual(planner.motion.stopped, 0.)
+
+    def test_repeated_failed_marker_can_use_known_water_without_marking_land(self):
+        world = self.world()
+        planner = AutopilotPlanner(settings())
+        pos, goal = (1531, 4550), (1547, 4478)
+        world.chart.water((1766, 4542))
+        world.chart.water((1535, 4555))
+        self.assertEqual(planner._nearby_water(world, pos, goal, (1571, 4465)), (1766, 4542))
+        self.assertFalse(world.chart.red)
+
+    def test_forced_stop_cancels_optional_idle_even_with_a_winning_roll(self):
+        from unittest.mock import patch
+        planner = AutopilotPlanner(settings(idle_chance_percent=5), random.Random(2))
+        world = self.world()
+        world.npcs.clear()
+        planner.motion.observe(0., None)
+        planner.motion.observe(2., None)
+        with patch.object(planner.rng, 'randrange', return_value=0):
+            route = planner._movement(world, world.position(2.), 2., 500)
+        self.assertEqual(route[1], 'patrol')
+        self.assertEqual(planner.idle_until, 0.)
+
+    def test_single_chest_after_a_stop_keeps_varied_runway_within_settings(self):
+        planner = AutopilotPlanner(settings(chest_pass_distance=[1, 360]), random.Random(11))
+        planner.motion.observe(0., None)
+        planner.motion.observe(1., None)
+        def pass_length():
+            goal, uid = planner._chest_pass((2100, 2400), [(0., 8, (2400, 2400))], (4800, 4800))
+            self.assertEqual(uid, 8)
+            return goal[0] - 2400
+        passes = [pass_length() for _ in range(100)]
+        self.assertGreater(len(set(passes)), 30)
+        self.assertGreater(sorted(passes)[50], 245)
+        self.assertTrue(all(1 <= d <= 360 for d in passes))
+        planner.configure(settings(chest_pass_distance=[42, 42]))
+        self.assertEqual(pass_length(), 42)
 
     def test_one_visible_inbound_ship_is_not_always_the_last(self):
         planner, world = self.moving_to_loot()

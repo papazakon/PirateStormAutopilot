@@ -17,13 +17,13 @@ if __package__:
     from .ballad_chart import BalladChart
     from .autopilot_settings import (PATROL_MAX, ballad_progress,
                                      normalize_autopilot_settings, patrol_distance)
-    from .ballad_tactics import (ApproachWatch, EdgeCoverage, PassageMemory, TurnClock,
+    from .ballad_tactics import (ApproachWatch, EdgeCoverage, MotionBudget, PassageMemory, TurnClock,
                                   pickup_before_intercept)
 else:
     from ballad_chart import BalladChart
     from autopilot_settings import (PATROL_MAX, ballad_progress,
                                     normalize_autopilot_settings, patrol_distance)
-    from ballad_tactics import (ApproachWatch, EdgeCoverage, PassageMemory, TurnClock,
+    from ballad_tactics import (ApproachWatch, EdgeCoverage, MotionBudget, PassageMemory, TurnClock,
                                  pickup_before_intercept)
 
 
@@ -422,6 +422,7 @@ class AutopilotPlanner:
         self.range_margin = {}
         self.watch = ApproachWatch()
         self.coverage = EdgeCoverage()
+        self.motion = MotionBudget()
         self.passage = PassageMemory()
         self.turn_clock = TurnClock()
         self.switch_ready_at = 0.0
@@ -501,6 +502,7 @@ class AutopilotPlanner:
         self.range_margin.clear()
         self.watch.reset()
         self.coverage = EdgeCoverage()
+        self.motion = MotionBudget()
         self.passage = PassageMemory()
         self.turn_clock = TurnClock()
         self.target_ready.clear()
@@ -670,6 +672,10 @@ class AutopilotPlanner:
                 spread = min(115, distance * .24) * self.rng.uniform(.75, 1)
                 angle = math.radians(self.rng.uniform(3, 10))
                 back, ahead = min(180, distance * .40), min(110, distance * .08)
+                if covered:
+                    # Preserve enough runway for the removal and next turn.
+                    far = max(self._segment_progress(p, pos, goal) for p in covered)
+                    back = min(back, max(0., distance * (1 - far) - 125))
                 offsets = (self.rng.uniform(-back, ahead), -back, ahead, 0)
                 # On long solo approaches even 8% of the heading correction
                 # can miss the inner pickup margin. Halve it before falling
@@ -1094,7 +1100,14 @@ class AutopilotPlanner:
         """
         _score, base_uid, base = min(rows)
         low, high = self.settings['chest_pass_distance']
-        tail = self.rng.uniform(low, high)
+        # A manual sweep typically continued ~293 units beyond the pickup.
+        # Allow tighter turns inside a group, but leave more runway after
+        # forced stops. Never widen the configured pass interval.
+        if len(rows) == 1 and not self.motion.allows(0., 5):
+            tail = low + (high - low) * self.rng.random() ** (1 / 3)
+        else:
+            preferred = min(high, max(low, 430 - math.dist(pos, base)))
+            tail = self.rng.triangular(low, high, preferred)
 
         def extend(origin, target):
             gap = math.dist(origin, target)
@@ -1175,12 +1188,15 @@ class AutopilotPlanner:
         return (best[2], 'search', best[1]) if best else None
 
     def _movement(self, world, pos, now, working_radius,
-                  combat_active=False, alive_count=0, focus_pos=None, intercept=None):
+                  combat_active=False, alive_count=0, focus_pos=None, intercept=None,
+                  reaction_pickup=False):
         size = world.map_size
         center = (size[0] / 2, size[1] / 2)
         rows = []
         for uid, (x, y, _seen) in world.chests.items():
             chest = (x, y)
+            if reaction_pickup and math.dist(pos, chest) > 460:
+                continue
             # Rank compatible pickups first. A large cluster on the wrong
             # side must not hide a small pickup on the way to the last ship.
             if intercept is not None:
@@ -1211,7 +1227,9 @@ class AutopilotPlanner:
             for _, uid, point in rows:
                 neighbours = sum(other != uid and math.dist(q, point) <= CHEST_CLUSTER_LINK
                                  for _, other, q in rows)
-                bonus = curiosity * self.coverage.discovery(point, now)
+                potential = self.coverage.potential(pos, point)
+                bonus = (curiosity * self.coverage.discovery(point, now)
+                         + .72 * maturity ** 2 * potential)
                 margin = self._fast_chest_margin(world, pos, point, neighbours, alive_count)
                 # Price a short local pickup by its incremental trip, even
                 # when the ship is already well outside the centre.
@@ -1253,6 +1271,8 @@ class AutopilotPlanner:
             goal, uid = self._chest_pass(pos, selected, size)
             return goal, 'chest', uid
 
+        if reaction_pickup:
+            return None
         # Do not turn towards a random patrol in the middle of crossing
         # a pickup while waiting for the removal. Combat may still preempt.
         if (self.deferred_chests and world.move and
@@ -1285,9 +1305,11 @@ class AutopilotPlanner:
             if (not combat_active and math.dist(pos, center) <= FAST_CENTER_PATROL_RADIUS
                     and self.settings['idle_chance_percent'] and
                     self.rng.randrange(100) < self.settings['idle_chance_percent']):
-                self.idle_until = now + self._seconds('idle_ms')
-                self.patrol_goal = None
-                return None
+                pause = self._seconds('idle_ms')
+                if self.motion.allows(pause, self.settings['idle_chance_percent']):
+                    self.idle_until = now + pause
+                    self.patrol_goal = None
+                    return None
             angle = self.rng.uniform(0, math.tau)
             radius = patrol_distance(self.settings, self.rng, combat_active=combat_active)
             self.patrol_goal = self._clamp(
@@ -1344,6 +1366,10 @@ class AutopilotPlanner:
             return None
         stop_range = max(380, self.attack_range - 70)
         travel = max(0.0, distance - stop_range)
+        # A tiny approach ends before the shot result arrives. Continue
+        # along the firing line while combat checks range independently.
+        if travel < 280 and distance > 300:
+            travel = min(280., distance - 300.)
         goal = (pos[0] + (target[0] - pos[0]) * travel / distance,
                 pos[1] + (target[1] - pos[1]) * travel / distance)
         # Target selection already applies the current centre preference.
@@ -1561,6 +1587,8 @@ class AutopilotPlanner:
             self.generation = world.generation
             self.map_ready_at = now + self._seconds('map_ready_ms')
         if now < self.map_ready_at:
+            if world.position(now) is not None:
+                self.motion.observe(now, world.move)
             return ()
         pos = world.position(now)
         if pos is None:
@@ -1568,6 +1596,7 @@ class AutopilotPlanner:
         self._observe_pending_move(world, now)
         if self.turn_clock.by_write:
             pos = world.position(now) or pos
+        self.motion.observe(now, world.move)
         if world.reward_available:
             self.target = None
             self.pending_move = None
@@ -1587,7 +1616,7 @@ class AutopilotPlanner:
 
         center = (world.map_size[0] / 2, world.map_size[1] / 2)
         alive = {uid: npc for uid, npc in world.npcs.items() if npc.hp > 0}
-        self.coverage.observe(world.map_size, pos, now)
+        self.coverage.observe(world.map_size, pos, now, world.wave)
         combat_active = bool(alive)
         if combat_active != self.combat_active:
             self.combat_active = combat_active
@@ -1716,7 +1745,7 @@ class AutopilotPlanner:
             npc_position = npc.position(now)
             distance = math.dist(pos, npc_position)
             center_distance = math.dist(center, npc_position)
-            priority = distance if finish_now else center_distance * 1.35 + distance * .35
+            priority = distance if finish_now else distance + center_distance * .3
             if distance > self.attack_range:
                 priority += 2 * math.hypot(*world.map_size)
             rows.append((priority, distance, uid, npc))
@@ -1737,6 +1766,7 @@ class AutopilotPlanner:
             self.target = None
         approach = None
         focus = None
+        reaction_pickup = False
         if rows:
             locked = next((row for row in rows if row[2] == self.target and
                            row[1] <= self.attack_range), None)
@@ -1771,9 +1801,12 @@ class AutopilotPlanner:
             elif reaction_ready or (not finish_now and now >= ready):
                 approach = self._attack_approach(world, pos, uid, npc, now)
             if finish_now and len(alive) <= 2 and not reaction_ready:
-                # Keep the existing course during the reaction delay. Starting
-                # another outward loot leg here would require reversing it.
-                return tuple(commands)
+                # Attack timing is independent of collecting a compatible
+                # nearby drop. Never start a chase before the reaction ends.
+                if not world.chests or self._accepted_route_active(world, pos, now):
+                    return tuple(commands)
+                reaction_pickup = True
+                focus = npc
 
         if self._crossing_pickup(world, pos, now):
             return tuple(commands)
@@ -1817,7 +1850,7 @@ class AutopilotPlanner:
                 and turn_at < world.move[1] + min(.85, world.move[2] / 1000.)
                 and math.dist(pos, self.move_goal) > CHEST_PICKUP_RADIUS):
             return tuple(commands)
-        if (approach is not None or focus) and turn_at > now:
+        if not reaction_pickup and (approach is not None or focus) and turn_at > now:
             approach = self._attack_approach(world, pos, uid, npc, turn_at)
             urgent_finish = finish_now and approach is not None
         accepted_route = (self._accepted_route_active(world, pos, turn_at) and
@@ -1845,9 +1878,16 @@ class AutopilotPlanner:
                 world, pos, now, working_radius,
                 combat_active=combat_active, alive_count=len(alive),
                 focus_pos=focus.position(turn_at) if focus else None,
-                intercept=approach[0] if focus and approach else None)
+                intercept=approach[0] if focus and approach else None,
+                reaction_pickup=reaction_pickup)
         movement = loot_movement
-        if focus:
+        if reaction_pickup:
+            if not movement or movement[1] != 'chest' or movement[2] not in world.chests:
+                return tuple(commands)
+            point = world.chests[movement[2]][:2]
+            if math.dist(movement[0], focus.position(turn_at)) > self.attack_range - CHEST_PICKUP_RADIUS:
+                movement = (point, 'chest', movement[2])
+        elif focus:
             movement = self._finish_course(world, pos, focus, turn_at, movement,
                                            approach, accepted_route)
         elif (approach is not None and
@@ -1921,6 +1961,16 @@ class AutopilotPlanner:
         if reason == 'bypass' or self.passage.blocked(pos, command_goal):
             command_goal = goal
         command_goal = self._water_marker(world, pos, command_goal, reason, target)
+        if reason in ('patrol', 'attack_range', 'search', 'bypass') and self.failed_markers:
+            # One timeout is not evidence of an island. If the next leg
+            # would try almost the same point from rest, use a known
+            # nearby water sample instead. No persistent chart edit here.
+            stamp, origin, failed = self.failed_markers[-1]
+            if (now - stamp < 1.5 and math.dist(pos, origin) < 24
+                    and math.dist(command_goal, failed) < 145):
+                alternate = self._nearby_water(world, pos, command_goal, failed)
+                if alternate != command_goal:
+                    command_goal, reason, target = alternate, 'bypass', None
         if reason == 'chest' and self.failed_markers and target in world.chests:
             # A long overrun can land on an island even when the chest is
             # reachable. Try the visible pickup itself after a missed ACK,
@@ -1962,3 +2012,17 @@ class AutopilotPlanner:
                 'sent_at': now,
             }
         return tuple(commands)
+
+    def _nearby_water(self, world, pos, goal, failed):
+        chart = world.chart
+        x, y = chart._cell(goal)
+        candidates = []
+        for i in range(x - 10, x + 11):
+            for j in range(y - 10, y + 11):
+                point = chart.green.get((i, j))
+                if (not point or math.dist(pos, point) < 155 or
+                        math.dist(failed, point) < 75 or self.passage.blocked(pos, point)):
+                    continue
+                cost = math.dist(goal, point) + .25 * math.dist(pos, point)
+                candidates.append((cost, point))
+        return min(candidates)[1] if candidates else goal
