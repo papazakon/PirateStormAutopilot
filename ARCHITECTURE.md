@@ -6,13 +6,16 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.53` is `2027.01.02.52`.
+The release baseline for `2027.01.02.54` is `2027.01.02.53`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
 
+- Arena .54 keeps the opening delay editable from zero even with multiple
+  steps. Removing the opener retains that delay on the first slot. The
+  shared gap applies to later steps and to the next control after a miss.
 - Arena .53 reads the current guild from message 1004 and visible ship tags
   from 1012. Guild tags belong to the current session. Clear ship entries on
   removal or map change. Only manually selected exclusions persist. Match

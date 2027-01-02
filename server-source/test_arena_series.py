@@ -48,6 +48,24 @@ class SeriesTests(unittest.TestCase):
         return dict(items[0], delay_ms=delay, alternatives=[
             {k: item[k] for k in ('kind', 'id', 'guard', 'radius')} for item in items[1:]])
 
+    def test_rocket_fallback_uses_shared_gap_from_send_not_step_delay_or_reply(self):
+        shield, eagle, shock, _ = new_arena_profile()['steps']
+        for gap in (801, 975):
+            for result in ('miss','timeout'):
+                with self.subTest(gap=gap, result=result):
+                    runner = self.make(gap_ms=gap,steps=[
+                        self.slot(eagle,shock), dict(shield,delay_ms=3000)])
+                    first = next(e for e in self.advance(0) if e['event']=='cast')
+                    runner.mark_dispatched(first['serial'],123,10)
+                    if result == 'miss':
+                        runner.resolve(85,first['serial'],123,'miss')
+                    else:
+                        self.advance(511)
+                    self.assertEqual(self.advance(10+gap-1),[])
+                    self.cast(10+gap,82)
+                    self.assertEqual(self.advance(10+gap+2999),[])
+                    self.cast(10+gap+3000,46)
+
     def test_two_misses_keep_ordinary_actions_and_reset_next_run(self):
         shield, eagle, shock, mine = new_arena_profile()['steps']
         order = dict(shield, kind='order', id=1, delay_ms=900)
