@@ -6,12 +6,19 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.01.46` is `2027.01.01.45`.
+The release baseline for `2027.01.02.47` is `2027.01.01.46`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Game HP and maximum are independent fields owned by the current login.
+  Keep them across harbor transitions, clear them on every login, and never
+  manufacture a full heal from a desktop sample. The runtime checks missing
+  fields every second. Status polling continues without a local player ID.
+  Ballad completion accepts fresh health only for its own map generation and
+  binding. Recheck it before running a queued desktop entry callback.
 
 - Autopilot activation and its revision belong to one game connection.
   `RelayState.runtime_profile` overlays that connection's explicit choice

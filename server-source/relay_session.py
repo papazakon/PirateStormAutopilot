@@ -95,6 +95,7 @@ class GameSession(FinisherMixin):
         self.arena = Arena()
         self.details = ItemDetails()
         self.expiry_timer = None
+        self.game_health = None
         self.player_hp: int | None = None
         self.player_max_hp: int | None = None
         self.player_hp_seen_at = 0.0
@@ -273,6 +274,7 @@ class GameSession(FinisherMixin):
             self.bonus_wave = 0
             self.arena = Arena()
             self.details = ItemDetails()
+            self.game_health = None
             self.player_hp = self.player_max_hp = None
             self.player_hp_seen_at = 0.0
             self.health_sync_issue = None

@@ -9,11 +9,13 @@ import time
 from pathlib import Path
 
 if __package__:
+    from .server_events import restore_game_health
     from .ballad_chart import maintain_chart
     from .repair_distance import RepairDistance, timings
     from .server_autopilot import (AutopilotPlanner, AutopilotWorld,
                                    validate_autopilot_config)
 else:
+    from server_events import restore_game_health
     from ballad_chart import maintain_chart
     from repair_distance import RepairDistance, timings
     from server_autopilot import (AutopilotPlanner, AutopilotWorld,
@@ -96,6 +98,21 @@ class ServerAutomation:
         self.autopilot_task = asyncio.create_task(self._autopilot_loop())
         loop = asyncio.get_running_loop()
         self.keeper.armed_changed = lambda: loop.call_soon_threadsafe(self._publish_armed)
+        self._health_timer = loop.call_later(1.0, self._health_tick)
+
+    def _health_tick(self):
+        """Run independently of the desktop, repair switch and map planner."""
+        s = self.session
+        if self.closed or s.closed:
+            return
+        self._health_timer = asyncio.get_running_loop().call_later(1.0, self._health_tick)
+        if (getattr(s, 'automation', None) is not self or not s.uid
+                or s.upstream_lock.locked()):
+            return
+        if restore_game_health(s):
+            self.repair_changed.set()
+            s.relay.event('repair_health_restored', session=s.id, uid=s.uid,
+                          hp=s.player_hp, max_hp=s.player_max_hp)
 
     async def _owned_group_send(self, payload, cancelled):
         if self.closed or self.session.closed:
@@ -553,6 +570,7 @@ class ServerAutomation:
             pending = tuple(self._group_futures)
         for future in pending:
             future.cancel()
+        self._health_timer.cancel()
         self.repair_task.cancel()
         self.autopilot_task.cancel()
         self._chart_closing.set()

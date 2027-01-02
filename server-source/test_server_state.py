@@ -199,6 +199,15 @@ class StatePersistenceTests(unittest.TestCase):
                              'repair_health_mismatch')
             self.assertEqual(relay.events[-1]['server_hp'], 29465)
             self.assertEqual(relay.events[-1]['client_hp'], 40735)
+            session.game_health = (session.id, session.uid, 29465, 40735, 7.)
+            session.player_hp = session.player_max_hp = None
+            body = json.dumps(dict(uid=42, session='fixture', hp=None,
+                                   max_hp=40735)).encode()
+            status, _ = asyncio.run(relay._request('POST', '/v1/repair/health', body))
+            self.assertEqual(status, 200)
+            self.assertEqual((session.player_hp, session.player_max_hp), (29465, 40735))
+            self.assertEqual(session.health_sync_issue, 'mismatch')
+            self.assertEqual(relay.events[-1]['kind'], 'repair_health_restored')
 
     def test_desktop_health_heartbeat_does_not_invent_missing_current_hp(self):
         with tempfile.TemporaryDirectory() as folder:

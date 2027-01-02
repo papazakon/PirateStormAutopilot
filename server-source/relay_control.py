@@ -16,11 +16,13 @@ from urllib.parse import urlsplit
 
 try:
     from . import control_http
+    from .server_events import restore_game_health
     from .relay_state import SettingsUnavailable
     from .server_runtime import canonical_groups, timings
     from .server_autopilot import validate_autopilot_config
 except ImportError:
     import control_http
+    from server_events import restore_game_health
     from relay_state import SettingsUnavailable
     from server_runtime import canonical_groups, timings
     from server_autopilot import validate_autopilot_config
@@ -472,13 +474,16 @@ class RelayControl:
                         session.uid != uid):
                     return 409, {'error': 'game session changed'}
                 now = time.monotonic()
+                if restore_game_health(session):
+                    self.event('repair_health_restored', session=session.id, uid=uid,
+                               hp=session.player_hp, max_hp=session.player_max_hp)
                 old_hp, old_maximum = session.player_hp, session.player_max_hp
                 # The desktop world snapshot is not in the game data path and
                 # can retain an old HP value. Current HP therefore comes only
                 # from relayed game packets. The heartbeat may fill a missing
                 # maximum after login/ship change, but cannot overwrite either
                 # value once the relay has learned it from the game.
-                if old_maximum is None:
+                if old_maximum is None and (old_hp is None or old_hp <= maximum):
                     session.player_max_hp = maximum
                 issue = None
                 if hp is not None:
@@ -487,6 +492,9 @@ class RelayControl:
                     elif old_hp != hp or (old_maximum is not None and
                                           old_maximum != maximum):
                         issue = 'mismatch'
+                elif ((old_maximum is not None and old_maximum != maximum)
+                      or (old_hp is not None and old_hp > maximum)):
+                    issue = 'mismatch'
                 previous_issue = getattr(session, 'health_sync_issue', None)
                 last_issue_at = getattr(session, 'health_sync_issue_logged_at', 0.0)
                 if issue is not None:
@@ -500,7 +508,7 @@ class RelayControl:
                             client_hp=hp, client_max_hp=maximum)
                         session.health_sync_issue_logged_at = now
                     session.health_sync_issue = issue
-                elif previous_issue is not None:
+                elif previous_issue is not None and hp is not None:
                     self.event('repair_health_sync_recovered', session=session.id,
                                uid=uid, server_hp=old_hp,
                                server_max_hp=old_maximum,

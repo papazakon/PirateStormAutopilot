@@ -71,12 +71,38 @@ def incoming_records(kind, body):
     return [(kind, body)]
 
 
+def _game_health(session):
+    """Last HP fields observed on this login, independent of map observations."""
+    record = getattr(session, 'game_health', None)
+    if record is None or record[:2] != (getattr(session, 'id', None), session.uid):
+        return None, None, 0.0
+    return record[2:]
+
+
+def _remember_health(session, hp, maximum, now):
+    current, limit, seen = _game_health(session)
+    if maximum is not None:
+        limit = maximum
+    if hp is not None:
+        current, seen = hp, now
+    session.game_health = (getattr(session, 'id', None), session.uid, current, limit, seen)
+
+
+def restore_game_health(session):
+    """Only restore missing values from this login. Never synthesize a heal."""
+    hp, maximum, seen = _game_health(session)
+    before = session.player_hp, session.player_max_hp
+    if hp is not None and session.player_hp is None:
+        session.player_hp, session.player_hp_seen_at = hp, seen
+    if maximum is not None and session.player_max_hp is None:
+        session.player_max_hp = maximum
+    return before != (session.player_hp, session.player_max_hp)
+
+
 def update_world(session, records, now):
     """Apply the whole batch before deciding whether the selected ship is eligible."""
     changed = set()
     own = False
-    own_hp_in_batch = False
-    own_max_in_batch = False
     repair = getattr(session.automation, 'repair', None)
     distance = getattr(repair, 'distance_policy', None)
     for kind, data in records:
@@ -86,15 +112,11 @@ def update_world(session, records, now):
         if kind in (1107, 1271):
             session.in_harbor = True
             session.selected = None
-            # Login/ship snapshots can contain the fresh HP records before the
-            # harbor marker in the same outer packet.  Discard values from an
-            # older packet, but keep authoritative values already read from
-            # this batch or repair can remain armed forever without max HP.
-            if not own_hp_in_batch:
-                session.player_hp = None
-                session.player_hp_seen_at = 0.0
-            if not own_max_in_batch:
-                session.player_max_hp = None
+            # Harbor clears map entities and repair activity, not the ship.
+            # HP and its maximum often arrived in separate, earlier frames.
+            # Drop unverified projections, including a desktop-only maximum.
+            session.player_hp, session.player_max_hp, session.player_hp_seen_at = (
+                _game_health(session))
             session.last_hp.clear()
             session.hp_seen.clear()
             if session.automation is not None:
@@ -123,8 +145,7 @@ def update_world(session, records, now):
                     changed.add(target)
                 if target == session.uid:
                     own = True
-                    own_hp_in_batch |= hp is not None
-                    own_max_in_batch |= maximum is not None
+                    _remember_health(session, hp, maximum, now)
                     old_maximum = session.player_max_hp
                     maximum_changed = (maximum is not None and
                                        old_maximum is not None and

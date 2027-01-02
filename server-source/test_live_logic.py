@@ -34,6 +34,34 @@ class Sink:
 
 
 class LiveLogic(unittest.IsolatedAsyncioTestCase):
+    async def test_harbor_keeps_only_confirmed_ship_data_across_frames(self):
+        s = self.s
+        update_world(s, [(1154, struct.pack('>II', 7, 48235))], 10)
+        update_world(s, [(1107, b'')], 12)
+        self.assertEqual((s.player_hp, s.player_max_hp), (None, 48235))
+        for hp in (48235, 31020, 0):
+            update_world(s, [(1153, struct.pack('>IIB', 7, hp, 0))], 13)
+            for k in (1107, 1271):
+                update_world(s, [(k, b'')], 20)
+                self.assertEqual((s.player_hp, s.player_max_hp, s.player_hp_seen_at),
+                                 (hp, 48235, 13))
+        update_world(s, [(1154, struct.pack('>II', 7, 51000)), (1107, b'')], 21)
+        self.assertEqual((s.player_hp, s.player_max_hp), (0, 51000))
+        s.uid = 8
+        update_world(s, [(1107, b'')], 25)
+        self.assertEqual((s.player_hp, s.player_max_hp), (None, None))
+        self.assertFalse(s.up_writer.sent)
+
+    async def test_health_clock_recovers_missing_fields_without_repair(self):
+        s = self.s
+        update_world(s, [(1154, struct.pack('>II', 7, 48235)),
+                         (1153, struct.pack('>IIB', 7, 40123, 0))], 11)
+        s.player_hp = s.player_max_hp = None
+        await asyncio.sleep(1.15)
+        self.assertEqual((s.player_hp, s.player_max_hp, s.player_hp_seen_at),
+                         (40123, 48235, 11))
+        self.assertFalse(s.up_writer.sent)
+
     async def asyncSetUp(self):
         noop = lambda *a, **k: None
         relay = SimpleNamespace(loop=asyncio.get_running_loop(), event=noop,

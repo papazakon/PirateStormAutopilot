@@ -27,6 +27,11 @@ class RuntimeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.session.upstream_lock.locked())
             self.assertTrue(self.session.finisher_lock.locked())
 
+    async def test_same_uid_new_login_forgets_ship_observations(self):
+        self.session.game_health = (self.session.id, 1, 200, 200, 1.)
+        await self.handover(1)
+        self.assertIsNone(self.session.game_health)
+
     def arena(self):
         arena = self.session.arena
         arena.configure(dict(enabled=True, revision=1, kind='order', id=5))
