@@ -547,6 +547,93 @@ class PlannerTests(unittest.TestCase):
                                 for c in planner.decide(world, t)))
         self.assertGreater(len(samples), 10)
 
+    def test_ballad_visibility_flicker_does_not_reverse_intercept(self):
+        # Two one-tick losses on wave seven with loot behind our ship.
+        world = self.world()
+        world.wave = 7
+        world.position_value = (3250, 3715)
+        world.npcs.clear()
+        world.chests[10] = (3395, 3931, 0.)
+        enemy = object_body(7, x=2395, y=3020)
+        world.apply(1012, enemy, 0.)
+        planner = AutopilotPlanner(settings(), random.Random(4))
+        first, = planner.decide(world, 0.)
+        self.assertEqual(first.reason, 'attack_range')
+        planner.mark_dispatched(first, 0.)
+        world.apply(1014, struct.pack('>I', 7), .25)
+        confirm_move(world, first, .25, duration=2200)
+        self.assertFalse(planner.decide(world, .251))
+        self.assertEqual(planner.move_target, 7)
+        for t in (.5, 1.5):
+            world.apply(1012, enemy, t)
+            for command in planner.decide(world, t):
+                self.assertEqual(command.reason, 'attack_range')
+                planner.mark_dispatched(command, t)
+            world.apply(1014, struct.pack('>I', 7), t+.25)
+            self.assertFalse(planner.decide(world, t+.251))
+        world.apply(1031, struct.pack('>I', 7), 1.8)
+        self.assertEqual(planner.decide(world, 1.81)[0].reason, 'chest')
+
+    def test_lost_ship_hold_ends_on_expiry_wave_death_or_visible_alternative(self):
+        for case in ('expiry', 'wave', 'death', 'other'):
+            with self.subTest(case=case):
+                world = self.world()
+                world.wave = 7
+                world.npcs[7].x = 3500
+                world.chests[10] = (2150, 2400, 0.)
+                planner = AutopilotPlanner(settings(), random.Random(4))
+                move, = planner.decide(world, 0.)
+                self.assertEqual(move.reason, 'attack_range')
+                world.apply(1014, struct.pack('>I', 7), .1)
+                self.assertFalse(planner.decide(world, .11))
+                if case == 'wave':
+                    world.sync_map(13, (4800, 4800), 8)
+                elif case == 'death':
+                    world.apply(1031, struct.pack('>I', 7), .15)
+                elif case == 'other':
+                    world.apply(1012, object_body(8), .15)
+                commands = planner.decide(world, .5 if case == 'expiry' else .2)
+                if case == 'other':
+                    self.assertIn(('attack', 8), [(c.kind, c.target) for c in commands])
+                else:
+                    self.assertEqual(commands[0].reason, 'chest')
+
+    def test_firing_through_pickup_does_not_reverse_for_idle_patrol(self):
+        world = self.world()
+        world.move = ([(2200, 2400), (2500, 2400)], 0., 800)
+        planner = AutopilotPlanner(settings(), random.Random(4))
+        commands = planner.decide(world, .4)
+        self.assertEqual([c.kind for c in commands], ['attack'])
+        world.chests[10] = (2560, 2400, .45)
+        self.assertIn('chest', [c.reason for c in planner.decide(world, .5)])
+
+    def test_hidden_ship_zero_hp_and_new_map_cancel_grace(self):
+        for kind, body in ((1153, struct.pack('>II', 7, 0)),
+                           (1152, struct.pack('>IBII', 7, 2, 0, 1000)),
+                           (1025, struct.pack('>IIBhBiB', 5, 7, 0, 1, 1, 0, 0)),
+                           (None, None)):
+            with self.subTest(kind=kind):
+                world = self.world()
+                world.apply(1014, struct.pack('>I', 7), .1)
+                self.assertTrue(world.briefly_hidden(7, .35))
+                if kind is None:
+                    world.reset(13, (4800, 4800), 1)
+                else:
+                    world.apply(kind, body, .36)
+                self.assertFalse(world.briefly_hidden(7, .36))
+
+    def test_patrol_gap_does_not_block_shots_or_real_drops(self):
+        for drop in (False, True):
+            world = self.world()
+            world.chests[10] = (2405, 2400, 0.)
+            world.apply(1067, struct.pack('>I', 10), .1)
+            planner = AutopilotPlanner(settings(), random.Random(4))
+            self.assertEqual([c.kind for c in planner.decide(world, .11)], ['attack'])
+            if drop:
+                world.chests[11] = (2600, 2400, .2)
+            commands = planner.decide(world, .2 if drop else .61)
+            self.assertIn('chest' if drop else 'patrol', [c.reason for c in commands])
+
     def test_last_two_approach_after_reaction_instead_of_chasing_opposite_loot(self):
         for count in (1, 2):
             for delay in (500, 635, 700):

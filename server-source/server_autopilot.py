@@ -40,6 +40,8 @@ LOOT_MEMORY_SECONDS = 270.0
 LOOT_VISIBILITY_EXIT = 850.0
 LOOT_RECHECK_DISTANCE = 720.0
 MOVE_PHASE_SECONDS = 0.250
+# A ship at the visibility edge can return on the next world update.
+VISIBILITY_GRACE = MOVE_PHASE_SECONDS + .065
 SPAWN_SPREAD_SECONDS = 6 * MOVE_PHASE_SECONDS
 OPTIONAL_STEER_SECONDS = (.27, .69)
 STEER_PERIOD = .495
@@ -192,6 +194,8 @@ class AutopilotWorld:
         self.move_phase_samples = deque(maxlen=80)
         self.travel_speed = 381.
         self.npcs = {}
+        self.last_hidden = None
+        self.last_near_removal = None
         self.chests = {}
         self.unseen_loot = {}
         self.reward_available = False
@@ -213,6 +217,8 @@ class AutopilotWorld:
         self.move_phase_samples.clear()
         self.travel_speed = 381.
         self.npcs.clear()
+        self.last_hidden = None
+        self.last_near_removal = None
         self.chests.clear()
         self.unseen_loot.clear()
         self.reward_available = False
@@ -232,7 +238,21 @@ class AutopilotWorld:
             # delayed old plan, and must invalidate targets and routes.
             self.reset(map_id, size, next_wave)
             return True
+        if self.wave != next_wave:
+            self.last_hidden = None
+            self.last_near_removal = None
         self.wave = next_wave
+        return False
+
+    def briefly_hidden(self, uid, now):
+        hidden = self.last_hidden
+        return bool(hidden and uid == hidden[0] and self.wave == hidden[1]
+                    and not self.npcs and now < hidden[2])
+
+    def _hidden_kill(self, uid, hp):
+        if hp == 0 and self.last_hidden and uid == self.last_hidden[0]:
+            self.last_hidden = None
+            return True
         return False
 
     def position(self, now):
@@ -261,6 +281,7 @@ class AutopilotWorld:
                     self.chart.water(self.position_value)
                 self.move = None
             elif row['kind'] in (0, 1) and not row['human']:
+                self.last_hidden = None
                 self.npcs[uid] = Npc(
                     uid, row['hp'], row['maximum'], row['x'], row['y'],
                     False, now)
@@ -293,10 +314,18 @@ class AutopilotWorld:
             return True
         if kind in (1014, 1031) and len(data) >= 4:
             uid = struct.unpack_from('>I', data)[0]
-            self.npcs.pop(uid, None)
+            removed = self.npcs.pop(uid, None)
+            # Visibility loss is not a kill. Never keep a hidden NPC in
+            # the attack list, only protect the course we already chose.
+            if kind == 1014 and removed and removed.hp > 0 and not self.npcs:
+                self.last_hidden = (uid, self.wave, now + VISIBILITY_GRACE)
+            elif kind == 1031:
+                self._hidden_kill(uid, 0)
             return True
         if kind == 1153 and len(data) >= 8:
             uid, hp = struct.unpack_from('>II', data)
+            if self._hidden_kill(uid, hp):
+                return True
             if uid in self.npcs and hp <= self.npcs[uid].maximum:
                 self.npcs[uid].hp = hp
                 if hp == 0:
@@ -304,6 +333,8 @@ class AutopilotWorld:
                 return True
         if kind == 1152 and len(data) >= 13:
             uid, _graphic, hp, maximum = struct.unpack_from('>IBII', data)
+            if maximum <= 100_000_000 and self._hidden_kill(uid, hp):
+                return True
             if uid in self.npcs and 0 <= hp <= maximum <= 100_000_000:
                 self.npcs[uid].hp = hp
                 self.npcs[uid].maximum = maximum
@@ -313,6 +344,8 @@ class AutopilotWorld:
         if kind == 1025 and len(data) >= 17:
             _source, target, _kind, _ammo, _impact, hp, _flags = (
                 struct.unpack_from('>IIBhBiB', data))
+            if self._hidden_kill(target, hp):
+                return True
             if target in self.npcs and 0 <= hp <= self.npcs[target].maximum:
                 self.npcs[target].hp = hp
                 if hp == 0:
@@ -339,6 +372,8 @@ class AutopilotWorld:
             uid = struct.unpack_from('>I', data)[0]
             row = self.chests.pop(uid, None)
             pos = self.position(now)
+            if row and pos and math.dist(pos, row[:2]) <= CHEST_PICKUP_RADIUS:
+                self.last_near_removal = now
             if (self.map_id == 13 and row and pos and
                     math.dist(pos, row[:2]) >= LOOT_VISIBILITY_EXIT):
                 # Removal at the edge often means loss of sight. Keep a
@@ -1210,6 +1245,16 @@ class AutopilotPlanner:
 
         if self.passage.marks and math.dist(pos, self.passage.marks[-1][1]) < 155:
             return self.passage.marks[-1][2], 'bypass', None
+        # A nearby removal often precedes the next drop by one or two
+        # updates. During combat, suppress only the optional patrol. Any
+        # useful pickup, interception or correction remains eligible now.
+        if self.target in world.npcs and (
+                (world.last_near_removal is not None and
+                 now - world.last_near_removal < 2 * MOVE_PHASE_SECONDS) or
+                (world.move and now < world.move[1] + world.move[2] / 1000.
+                 and math.dist(pos, world.move[0][-1]) <= CHEST_CLUSTER_LINK)):
+            self.patrol_goal = None
+            return None
         if now < self.idle_until:
             return None
         if self.patrol_goal is None or math.dist(pos, self.patrol_goal) <= 100:
@@ -1378,7 +1423,8 @@ class AutopilotPlanner:
             not self._route_has_collectible(
                 world, world.position(now), pending['goal']) or
             pending['reason'] == 'attack_range' and
-            pending['target'] not in world.npcs)
+            pending['target'] not in world.npcs and
+            not world.briefly_hidden(pending['target'], now))
         if pending['generation'] != world.generation or target_gone:
             self._remember_pending_move(now)
             self.pending_move = None
@@ -1501,6 +1547,13 @@ class AutopilotPlanner:
             self.patrol_goal = None
             return ()
         commands = []
+
+        if (world.briefly_hidden(self.target, now) or
+                (self.route_reason == 'attack_range' and
+                 world.briefly_hidden(self.route_target, now))):
+            # The ACK has already been processed. Do not send another
+            # command until visibility settles or a kill is confirmed.
+            return ()
 
         center = (world.map_size[0] / 2, world.map_size[1] / 2)
         alive = {uid: npc for uid, npc in world.npcs.items() if npc.hp > 0}
