@@ -525,6 +525,28 @@ class PlannerTests(unittest.TestCase):
         goal = struct.unpack('>hh', returned.messages[0][1])
         self.assertLessEqual(math.dist(goal, (2400, 2400)), 400)
 
+    def test_incoming_range_margin_is_stable_bounded_and_skips_last_three(self):
+        samples = set()
+        for seed in range(24):
+            world = self.world()
+            world.wave = 9
+            for uid in range(8, 11):
+                world.apply(1012, object_body(uid, x=4050, y=2250+uid*10), 0)
+            world.npcs[7].move = ([(3120, 2400), (3040, 2400)], 0., 1000)
+            planner = AutopilotPlanner(settings(), random.Random(seed))
+            self.assertFalse(any(c.kind == 'attack' for c in planner.decide(world, 0.)))
+            margin = planner.range_margin[7]
+            self.assertTrue(2 <= margin <= 20)
+            samples.add(margin)
+            planner.decide(world, .01)
+            self.assertEqual(planner.range_margin[7], margin)
+            if seed % 2:
+                world.npcs.pop(10)
+            t = .02 if seed % 2 else .25
+            self.assertTrue(any(c.kind == 'attack' and c.target == 7
+                                for c in planner.decide(world, t)))
+        self.assertGreater(len(samples), 10)
+
     def test_last_two_approach_after_reaction_instead_of_chasing_opposite_loot(self):
         for count in (1, 2):
             for delay in (500, 635, 700):

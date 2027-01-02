@@ -364,6 +364,7 @@ class AutopilotPlanner:
         self.target = None
         self.target_ready = {}
         self.in_range_since = {}
+        self.range_margin = {}
         self.watch = ApproachWatch()
         self.coverage = EdgeCoverage()
         self.passage = PassageMemory()
@@ -442,6 +443,7 @@ class AutopilotPlanner:
         self.map_ready_at = 0.0
         self.target = None
         self.in_range_since.clear()
+        self.range_margin.clear()
         self.watch.reset()
         self.coverage = EdgeCoverage()
         self.passage = PassageMemory()
@@ -1532,6 +1534,7 @@ class AutopilotPlanner:
         if world.wave != self.wave_number:
             self.watch.reset()
             self.in_range_since.clear()
+            self.range_margin.clear()
             self.target_ready.clear()
             # A previously useful outward leg cannot own the new wave.
             self._remember_pending_move(now)
@@ -1575,9 +1578,20 @@ class AutopilotPlanner:
                     max(2 * self.attack_range, math.dist(center, pos)) and
                     math.dist(pos, npc_position) > self.attack_range):
                 continue
-            in_range = math.dist(pos, npc_position) <= self.attack_range
+            gap = math.dist(pos, npc_position)
+            in_range = gap <= self.attack_range
             if in_range:
                 self.in_range_since.setdefault(uid, now)
+            # One small inward margin per approaching ship. This overlaps
+            # acquisition and the center wait, never extending the shot range.
+            if (in_range and not finish_now and uid != self.target and npc.move
+                    and gap > self.attack_range - 20
+                    and now - self.in_range_since[uid] < MOVE_PHASE_SECONDS
+                    and math.dist(pos, npc.position(now + MOVE_PHASE_SECONDS)) < gap):
+                if uid not in self.range_margin:
+                    self.range_margin[uid] = self.rng.uniform(2., 20.)
+                if gap > self.attack_range - self.range_margin[uid]:
+                    continue
             if (in_range and uid != self.target and not finish_now and npc.move and
                     now - self.in_range_since[uid] < 1.65 * (1 - maturity) * (1 - cleared) and
                     math.dist(center, npc_position) > working_radius and
