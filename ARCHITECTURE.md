@@ -6,12 +6,21 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.49` is `2027.01.02.48`.
+The release baseline for `2027.01.02.50` is `2027.01.02.49`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Ballad sidesteps keep their pending response deadline. After confirmation,
+  preserve the short lateral leg while allowing independent shots. Manual
+  steering, map changes and real stalls still invalidate it. A visible
+  chest proves water at its location. Remember a failed approach locally
+  and permit collection from another angle.
+- Ballad reward retries distinguish a busy desktop before dispatch from
+  an ambiguous timeout. Respect ownership and map generation on completion.
+  A late timeout after a confirmed transition is diagnostic only.
 
 - Ballad re-entry uses one monotonic deadline for the first attempt after
   exit. Both the desktop tick and the recovery callback share it. The

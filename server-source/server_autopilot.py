@@ -1166,7 +1166,7 @@ class AutopilotPlanner:
                   math.dist(focus_pos, chest) > self.attack_range - CHEST_PICKUP_RADIUS):
                 continue
             if (self.deferred_chests.get(uid, 0.) > now or
-                    self.passage.blocked(pos, chest)):
+                    self.passage.blocked(pos, chest, visible_pickup=True)):
                 continue
             center_distance = math.dist(center, chest)
             rows.append((math.dist(pos, chest) + center_distance * .08,
@@ -1449,6 +1449,12 @@ class AutopilotPlanner:
                     if (pending.get('written') and world.move and
                             world.move[1] == confirmation['began']):
                         points, began, duration = world.move
+                        # A confirmed origin can show real progress even on
+                        # a slow leg. Never use a predicted endpoint for this.
+                        origin = self.passage.origin
+                        progress = min(24., max(1.5, world.travel_speed * .2))
+                        if origin is not None and math.dist(points[0], origin) >= progress:
+                            self.passage.restart()
                         self.turn_clock.observe(confirmation['seq'], points, sent_at,
                                                 began, duration)
                         if self.turn_clock.by_write:
@@ -1600,8 +1606,15 @@ class AutopilotPlanner:
                 self.passage.stalled(pos, now)):
             rejected = [(t, q) for t, origin, q in self.failed_markers
                         if now - t < 1.6 and math.dist(origin, pos) <= 24
-                        and math.dist(q, self.passage.goal) < 225]
-            self.suspect_markers = tuple(rejected) if len(rejected) >= 2 else ()
+                        and (math.dist(q, self.passage.goal) < 225 or
+                             self._segment_distance(self.passage.goal, origin, q)
+                             <= CHEST_PICKUP_RADIUS)]
+            # A visible chest proves water. If the short retry also failed,
+            # avoid this approach and the failed overrun, not the chest from
+            # every direction for the lifetime of the obstacle record.
+            live = {row[:2] for row in world.chests.values()}
+            self.suspect_markers = (tuple((t, q) for t, q in rejected if q not in live)
+                                    if len(rejected) >= 2 else ())
             self.failed_markers.clear()
             self.stall_event = dict(
                 wave=world.wave, position=tuple(map(round, pos)),
@@ -1726,7 +1739,8 @@ class AutopilotPlanner:
             if uid in world.chests and expires > now}
 
         urgent_finish = bool(finish_now and approach is not None)
-        if urgent_finish and self.pending_move is not None:
+        if (urgent_finish and self.pending_move is not None
+                and self.pending_move['reason'] != 'bypass'):
             pending_route = (self.pending_move['goal'],
                              self.pending_move['reason'],
                              self.pending_move['target'])
@@ -1752,6 +1766,14 @@ class AutopilotPlanner:
         # Advance only movement geometry. Combat uses the current position.
         turn_at = self._turn_at(world, now)
         pos = world.position(turn_at) or pos
+        # A sidestep is short and has already been accepted. Replacing it
+        # mid-turn can send the ship straight back through the same obstacle.
+        # A stop, new wave, manual order or genuine stall clears this leg.
+        if (self.move_reason == 'bypass' and world.move and self.move_goal
+                and math.dist(world.move[0][-1], self.move_goal) <= 40
+                and turn_at < world.move[1] + min(.85, world.move[2] / 1000.)
+                and math.dist(pos, self.move_goal) > CHEST_PICKUP_RADIUS):
+            return tuple(commands)
         if (approach is not None or focus) and turn_at > now:
             approach = self._attack_approach(world, pos, uid, npc, turn_at)
             urgent_finish = finish_now and approach is not None
@@ -1814,10 +1836,22 @@ class AutopilotPlanner:
         if movement is None:
             return tuple(commands)
         goal, reason, target = movement
+        # At the end of a wave an intercept often reaches firing range
+        # just before a kill. Do not start a U-turn for distant loot in
+        # that gap. Keep incidental pickups and immediate shots.
+        if (finish_now and len(alive) > 1 and approach is None
+                and self.move_reason == 'attack_range' and world.move
+                and self._accepted_route_active(world, pos, turn_at)
+                and reason in ('chest', 'patrol', 'search')
+                and self._segment_progress(goal, pos, self.move_goal) < 0
+                and math.dist(pos, goal) > CHEST_CLUSTER_LINK):
+            return tuple(commands)
         if accepted_route and reason == 'chest' and not focus:
             goal = self._refresh_pickups(world, pos, goal, target)
             movement = (goal, reason, target)
-        if self.passage.blocked(pos, goal):
+        on_pickup = (reason == 'chest' and target in world.chests and
+                     goal == world.chests[target][:2])
+        if self.passage.blocked(pos, goal, visible_pickup=on_pickup):
             goal = self.passage.bypass(
                 pos, goal, center, lambda point: self._clamp(point, world.map_size))
             reason, target = 'bypass', None
@@ -1844,6 +1878,21 @@ class AutopilotPlanner:
         if reason == 'bypass' or self.passage.blocked(pos, command_goal):
             command_goal = goal
         command_goal = self._water_marker(world, pos, command_goal, reason, target)
+        if reason == 'chest' and self.failed_markers and target in world.chests:
+            # A long overrun can land on an island even when the chest is
+            # reachable. Try the visible pickup itself after a missed ACK,
+            # preserving all other disks on this sweep. Do not learn land
+            # from a single timeout.
+            stamp, origin, failed = self.failed_markers[-1]
+            anchor = world.chests[target][:2]
+            if (now - stamp < 1.6 and math.dist(pos, origin) <= 24
+                    and math.dist(failed, anchor) > 40
+                    and self._segment_distance(anchor, origin, failed) <= CHEST_PICKUP_RADIUS
+                    and not self.passage.blocked(pos, anchor, visible_pickup=True)
+                    and all(self._segment_distance(p[:2], pos, anchor) <= CHEST_PICKUP_RADIUS
+                            for p in world.chests.values()
+                            if self._segment_distance(p[:2], pos, command_goal) <= CHEST_PICKUP_RADIUS)):
+                command_goal = anchor
         if (focus and approach is None and reason not in ('attack_range', 'bypass')
                 and math.dist(command_goal, focus.position(turn_at)) > self.attack_range):
             # A varied marker can overrun a safe route. Use the original

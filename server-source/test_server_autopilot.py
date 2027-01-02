@@ -306,6 +306,79 @@ class PlannerTests(unittest.TestCase):
                 world.apply(1077, struct.pack('>Ihh', 5, 2400, 2400), t + .002)
         self.fail('accepted but immediately stopped route was not replaced')
 
+    def test_last_npc_does_not_cancel_outstanding_or_accepted_bypass(self):
+        world = self.world()
+        world.wave = 7
+        world.npcs[7].x = 3520
+        planner = AutopilotPlanner(settings(), random.Random(5))
+        planner.decide(world, 0)
+        planner.pending_move = None
+        planner.passage.marks = [(45., (2400, 2400), (2870, 2400))]
+        side, = planner.decide(world, .1)
+        self.assertEqual(side.reason, 'bypass')
+        planner.mark_dispatched(side, .1)
+        self.assertFalse(planner.decide(world, .32))
+        confirm_move(world, side, .35, 650)
+        planner.decide(world, .35)
+        planner.refresh_at = 0.
+        self.assertFalse(planner.decide(world, .63))
+        world.npcs[7].x = 2490
+        self.assertIn('attack', [c.kind for c in planner.decide(world, .65)])
+        world.npcs[7].x = 3520
+        self.assertIn('attack_range', [c.reason for c in planner.decide(world, 1.01)])
+
+    def test_no_ack_does_not_lock_bypass_or_override_manual_input(self):
+        world = self.world()
+        world.wave = 7
+        world.npcs[7].x = 3520
+        planner = AutopilotPlanner(settings(), random.Random(5))
+        planner.decide(world, 0)
+        planner.pending_move = None
+        planner.passage.marks = [(45., (2400, 2400), (2870, 2400))]
+        side, = planner.decide(world, .1)
+        planner.mark_dispatched(side, .1)
+        self.assertFalse(planner.decide(world, .35))
+        planner.decide(world, .54)
+        self.assertIsNone(planner.pending_move)
+        retry, = planner.decide(world, .7)
+        self.assertEqual(retry.reason, 'bypass')
+        planner.manual_movement(.71)
+        self.assertFalse(planner.decide(world, .99))
+
+    def test_timeout_on_long_chest_overrun_shortens_without_losing_pickup(self):
+        world = self.world()
+        world.npcs.clear()
+        world.chests = {20: (2670, 2400, 0.)}
+        planner = AutopilotPlanner(settings(), random.Random(9))
+        first, = planner.decide(world, 0.)
+        planner.mark_dispatched(first, 0.)
+        planner.decide(world, .44)
+        second, = planner.decide(world, .56)
+        self.assertEqual(second.reason, 'chest')
+        self.assertEqual(planner.pending_move['goal'], (2670, 2400))
+        self.assertFalse(world.chart.red)
+
+    def test_firing_line_is_not_abandoned_for_opposite_loot_between_kills(self):
+        world = self.world()
+        world.wave = 5
+        world.position_value = (2642, 2301)
+        world.npcs.clear()
+        for uid, x, y in ((7,3452,1933),(8,3530,1800),(9,3620,1720)):
+            world.apply(1012, object_body(uid,x=x,y=y), 0.)
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        first, = planner.decide(world, 0.)
+        self.assertEqual(first.reason,'attack_range')
+        planner.mark_dispatched(first, 0.)
+        confirm_move(world, first, .04, 850)
+        planner.decide(world, .04)
+        world.npcs[7].x, world.npcs[7].y = (3240, 1980)
+        world.chests = {10:(2437, 2648, .25)}
+        actions = planner.decide(world, .28)
+        self.assertIn('attack', [c.kind for c in actions])
+        self.assertNotIn('chest', [c.reason for c in actions])
+        world.apply(1031, struct.pack('>I',7), .32)
+        self.assertIn('attack_range', [c.reason for c in planner.decide(world,.35)])
+
     def test_blocked_only_pickup_takes_a_side_route_and_retries_from_new_angle(self):
         world = self.world()
         world.npcs.clear()
@@ -324,6 +397,15 @@ class PlannerTests(unittest.TestCase):
         self.assertTrue(world.chart.red)
         resumed, = planner.decide(world, 1.83)
         self.assertEqual((resumed.reason, resumed.target), ('chest', 20))
+
+    def test_failed_pickup_approach_is_directional_for_visible_chest(self):
+        planner = AutopilotPlanner(settings())
+        memory = planner.passage
+        origin, chest = (2400, 2400), (2670, 2400)
+        memory.marks = [(45., origin, chest)]
+        self.assertTrue(memory.blocked(origin, chest, visible_pickup=True))
+        self.assertFalse(memory.blocked((2400, 2635), chest, visible_pickup=True))
+        self.assertTrue(memory.blocked((2400, 2635), chest))
 
     def test_no_obstacle_from_manual_override_progress_or_failed_write(self):
         world = self.world()

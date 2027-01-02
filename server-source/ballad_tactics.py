@@ -79,10 +79,10 @@ class PassageMemory:
         self.restart()
         return True
 
-    def blocked(self, pos, goal):
+    def blocked(self, pos, goal, *, visible_pickup=False):
         for _, origin, end in reversed(self.marks):
             # Avoid the failed endpoint too, even on a longer pickup pass.
-            if math.dist(goal, end) < 58:
+            if not visible_pickup and math.dist(goal, end) < 58:
                 return True
             if math.dist(origin, pos) > 155:
                 continue
