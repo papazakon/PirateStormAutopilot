@@ -519,10 +519,16 @@ class Arena:
                     self._stun_hint_until = 0
                 runner = self.runner
                 if runner and target == runner.target and not snapshot:
+                    # An already active blind may be reported again before the
+                    # second rocket misses. Only its impact can confirm a hit.
+                    if effect == 7 and self._overlap is not None:
+                        return
                     if runner.pending is not None and effect == runner.stun_effect:
                         self._resolve(session, now, 'hit')
                     elif runner.late_stun(target, effect):
                         self._log(session, 'late_stun', target=target, effect=effect)
+                        if runner.target is None:
+                            self._finish(session, 'completed')
         elif kind == 1082 and len(body) == 5:
             target, effect = struct.unpack_from('>IB', body)
             if effect == 1:
@@ -607,14 +613,20 @@ class Arena:
                     self._stun_refusal(session, now, shot['at'])
                 self.runner.resolve_counter(
                     now * 1000, shot['serial'], shot['target'], 'refused', defer_retry=True)
+                if self.runner.target is None:
+                    self._finish(session, 'completed')
             elif kind == 1025 and len(body) == 17:
                 source, target, _attack, ammo, _impact, _hp, flags = struct.unpack(
                     '>IIBhBiB', body)
                 runner = self.runner
+                # A result which closes the previous run is never a new opener.
+                busy_at_arrival = self.source is not None
                 if (runner and runner.shot and source == session.uid and
                         target == runner.target and _attack == 0):
                     runner.resolve_counter(now * 1000, runner.shot['serial'], target,
                                            'miss' if flags & 2 else 'hit')
+                    if runner.target is None:
+                        self._finish(session, 'completed')
                 if (runner and runner.pending is not None and source == session.uid and
                         target == runner.target and runner.current[0] == 'item'):
                     if _attack == 3 and ammo == 0 and runner.stun_effect == 7:
@@ -658,12 +670,15 @@ class Arena:
                                   if session.in_harbor is not False else 'players_only')
                         self.last_skip = now
                     continue
-                # First cannon result in wire order wins, including a miss.
-                # The return shot cannot start another series after completion.
-                if (self.source is None and candidate is None
-                        and (self.last_hit is None or now - self.last_hit >= self.QUIET)
-                        and not (self._opponent == opponent and len(self._runners) == 2)):
-                    candidate = (side, opponent)
+                # A fresh shot after completion replays the original list for
+                # this opponent. Only legacy single actions need a quiet period.
+                if (not busy_at_arrival and self.source is None and candidate is None
+                        and (not self.legacy or self.last_hit is None
+                             or now - self.last_hit >= self.QUIET)):
+                    repeat = (self._opponent == opponent and self.direction in self._runners
+                              and self.result == 'completed')
+                    candidate = (self.direction if repeat else side, opponent)
+                    self._counter_seen = side == 'outgoing'
                     self._opponent = opponent
                 elif candidate and side == 'outgoing' and candidate[1] == opponent:
                     self._counter_seen = True

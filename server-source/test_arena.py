@@ -397,19 +397,114 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await batch(800,hit(42))
         self.assertEqual(len(self.out),2)
 
-    async def test_first_shot_wins_in_both_directions_even_after_completion(self):
+    async def test_next_shot_repeats_same_list_until_target_leaves(self):
         shield = new_arena_profile()['steps'][0]
-        data, batch = self.dual([shield], [dict(shield, id=25)])
+        _, batch = self.dual([shield], [dict(shield, id=25)])
         await batch(0, hit(7,42), hit(42))
-        self.assertEqual(self.a.direction, 'outgoing')
+        await batch(30, hit(42))
         await batch(50, (1133, struct.pack('>hi',25,8)))
-        await batch(6100, hit(42))
-        self.assertEqual(self.out, [(1130,struct.pack('>h',25))])
+        await batch(900)
+        self.assertEqual(self.a.episode, 1)
+        await batch(950, hit(42), hit(7,42))
+        self.assertEqual(self.out, [(1130,struct.pack('>h',25))]*2)
+        self.assertEqual(self.a.direction, 'outgoing')
+        await batch(997, (1133, struct.pack('>hi',25,7)))
         await batch(6300, (1014,struct.pack('>I',42)))
         await batch(6301, hit(42), hit(7,42))
         self.assertEqual(self.a.direction, 'incoming')
         self.assertEqual(self.out[-1], (1130,struct.pack('>h',46)))
-        self.assertEqual(self.a.episode, 2)
+        self.assertEqual(self.a.episode, 3)
+
+    async def test_counter_last_closes_without_triggering_outgoing(self):
+        shield = new_arena_profile()['steps'][0]
+        data,batch = self.dual([shield],[dict(shield,id=25)])
+        data['series_profile']['counter'] = True
+        self.a.configure(dict(data,revision=2))
+        await batch(0,hit(42))
+        await batch(40,(1133,struct.pack('>hi',46,8)))
+        self.assertIsNotNone(self.a.runner.shot)
+        await batch(50,hit(7,42))
+        self.assertIsNone(self.a.source)
+        self.assertIsNone(self.a.timer)
+        self.assertEqual(self.a.episode,1)
+        await batch(1000,hit(7,42))
+        self.assertEqual(self.a.episode,2)
+        self.assertEqual(self.a.direction,'incoming')
+        self.assertEqual(self.out[2:],[(1130,struct.pack('>h',46))])
+        await batch(1040,(1133,struct.pack('>hi',46,7)))
+        await batch(2010,hit(42))
+        self.assertEqual(self.a.episode,3)
+        self.assertIsNotNone(self.a.runner.shot)
+
+    async def test_counter_final_refusal_allows_next_incoming_without_quiet(self):
+        shield = new_arena_profile()['steps'][0]
+        data,batch = self.dual([shield],[],trigger_outgoing=False)
+        data['series_profile'].update(counter=True,step_retries=0)
+        self.a.configure(dict(data,revision=2))
+        await batch(0,hit(42))
+        await batch(40,(1133,struct.pack('>hi',46,8)))
+        await batch(50,(1024,bytes([16])))
+        self.assertIsNone(self.a.source)
+        await batch(900,hit(7,42))
+        self.assertEqual(self.a.episode,1)
+        await batch(1000,hit(42))
+        self.assertEqual(self.a.episode,2)
+
+    async def test_single_does_not_repeat_after_completion(self):
+        shield = new_arena_profile()['steps'][0]
+        _,batch = self.dual([shield],[shield],single=True)
+        await batch(0,hit(42))
+        await batch(30,(1133,struct.pack('>hi',46,8)))
+        await batch(6100,hit(42),hit(7,42))
+        self.assertFalse(self.a.enabled)
+        self.assertEqual(self.a.episode,1)
+
+    async def test_excluded_shots_never_replay_or_steal_another_target(self):
+        shield = new_arena_profile()['steps'][0]
+        _,batch = self.dual([shield],[dict(shield,id=25)],excluded_guilds=['TRV'])
+        await batch(0,guild_ship(42,b'ABC'),guild_ship(43,b'TRV'),hit(42))
+        await batch(30,(1133,struct.pack('>hi',46,8)))
+        await batch(900,hit(43),hit(7,43))
+        self.assertEqual(self.a.episode,1)
+        await batch(1000,hit(43),guild_ship(44,b'XYZ'),hit(7,44))
+        self.assertEqual(self.a.source,44)
+        self.assertEqual(self.a.direction,'outgoing')
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',25)))
+
+    async def test_reappearance_requires_fresh_shot_and_starts_at_first_step(self):
+        shield = new_arena_profile()['steps'][0]
+        _,batch = self.dual([shield,dict(shield,id=25,delay_ms=801)],[shield])
+        await batch(0,entity(42,True),hit(42))
+        await batch(30,(1133,struct.pack('>hi',46,7)))
+        await batch(120,(1014,struct.pack('>I',42)))
+        await batch(900,entity(42,True))
+        self.assertEqual(len(self.out),1)
+        await batch(950,hit(42))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',46))]*2)
+
+    async def test_extended_moon_does_not_replay_exhausted_wait_profile(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(shield)
+        await batch(0,effect_on(42,1),hit(42))
+        await batch(40,(1133,struct.pack('>hi',46,8)))
+        await batch(4050,effect_on(42,1))
+        await batch(15001,hit(42))
+        self.assertEqual(len(self.out),1)
+        await batch(16000,effect_off(42,1))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in [46,59]])
+
+    async def test_second_rocket_miss_while_first_still_active_is_not_success(self):
+        shield,eagle,shock,_ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[dict(eagle,delay_ms=0),
+                                      priority_step(shock,eagle,delay=801),shield])
+        await batch(0,hit(42))
+        await batch(60,effect_on(42,7))
+        await batch(802)
+        await batch(850,effect_on(42,7))
+        self.assertIsNotNone(self.a.runner.pending)
+        await batch(901,(1025,struct.pack('>IIBhBiB',7,42,3,82,2,100,2)))
+        await batch(1604)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (59,82,59)])
 
     async def test_own_trigger_ignores_rocket_and_dead_target_and_can_run_alone(self):
         shield = new_arena_profile()['steps'][0]

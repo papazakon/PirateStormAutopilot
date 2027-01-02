@@ -24,8 +24,12 @@ Implemented in the current source:
   Keep the original incoming series as series_profile. outgoing_profile is a
   detached initial copy with no counter. waiting_profile starts empty. Both
   new triggers default off. First cannon event observed by the relay selects
-  one primary series for that opponent. Changing the inactive list cannot
-  reinterpret a pending result. The counter belongs to incoming only.
+  one primary series for that opponent. After completion a fresh enabled
+  cannon event replays that list from step one in continuous modes. Losing
+  the target clears that choice. Never queue shots during a run or let the
+  final counter result trigger a new one. Legacy plain actions keep their
+  quiet period. Changing the inactive list cannot reinterpret a pending
+  result. The counter belongs to incoming only.
 - Each step owns its own delay and a primary action plus optional alternatives.
   Keep the three control items separate from ordinary alternatives in both
   directions. After a skip, keep the next delay relative to the last actual
@@ -36,8 +40,9 @@ Implemented in the current source:
   (59 and 82 use effect 7, mine 119 uses effect 53). After a miss, reconsider
   unspent options including a formerly distant mine at the next shared window.
   One successful action completes the step. Guard checks concern only those
-  three items. A rocket sent over existing effect 7 can also use its hit
-  result. Anonymous hits need matching consumption. Own stun pauses selection,
+  three items. A rocket sent over existing effect 7 requires its own hit
+  result. A repeated effect alone cannot override a miss. Anonymous hits
+  need matching consumption. Own stun pauses selection,
   including cooldown skips, without resetting the original shared window.
   Keep processing acknowledgements while stunned. Recheck availability on release.
 - Record visible effect events even when the arena is disabled. Effects 1
