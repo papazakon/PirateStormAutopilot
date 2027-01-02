@@ -74,11 +74,11 @@ class Arena:
         self._stun_hint_until = 0
         self._stun_released_at = None
         self.last_timeout = None
-        self._rocket_miss = None
+        self._rocket_miss = self._rocket_hit = self._overlap = None
 
     def close(self):
         self._wait_run = self._wait_key = None
-        self._rocket_miss = None
+        self._rocket_miss = self._rocket_hit = self._overlap = None
         if self.timer:
             self.timer.cancel()
             self.timer = None
@@ -284,7 +284,8 @@ class Arena:
         if not (main and main.target and main.stun_effect and main.waiting and self._wait_profile):
             return False
         end = self._moon_ends.get(main.target)
-        return end is not None and now * 1000 < end - self._reserve_ms()
+        return (main.target in self._moon_ends and
+                (end is None or now * 1000 < end - self._reserve_ms()))
 
     def _pending_runner(self):
         if self._wait_run and self._wait_run.pending is not None:
@@ -360,7 +361,8 @@ class Arena:
         if self._wait_run and self._wait_run.target and self._wait_profile:
             wake = self._wait_run.wake_at
             end = self._moon_ends.get(self._wait_run.target)
-            if wake is not None and end is not None and wake < end - self._reserve_ms():
+            if (wake is not None and self._wait_run.target in self._moon_ends
+                    and (end is None or wake < end - self._reserve_ms())):
                 due = wake if due is None else min(wake, due)
         key = (self.revision, self.episode, due)
         if self.timer and self._wake_key == key and not self.timer.cancelled():
@@ -461,13 +463,18 @@ class Arena:
                 self.effect_seen_ms.setdefault(target, {}).setdefault(effect, now * 1000)
                 # A sighting can contain an already running effect of unknown age.
                 # Estimate spare time only for a newly observed activation.
-                if effect == 1 and effect not in active and not snapshot:
-                    self._moon_ends[target] = now * 1000 + self.MOON_WINDOW_MS
+                if effect == 1:
+                    if not snapshot:
+                        # Standalone re-application extends the same window.
+                        self._moon_ends[target] = now * 1000 + self.MOON_WINDOW_MS
+                    elif effect not in active:
+                        # Unknown age. No artificial timer or reserved tail.
+                        self._moon_ends[target] = None
                 active[effect] = None
                 if target == session.uid and effect in STUN_EFFECTS:
                     self._stun_hint_until = 0
                 runner = self.runner
-                if runner and target == runner.target:
+                if runner and target == runner.target and not snapshot:
                     if runner.pending is not None and effect == runner.stun_effect:
                         self._resolve(session, now, 'hit')
                     elif runner.late_stun(target, effect):
@@ -553,13 +560,18 @@ class Arena:
                                            'miss' if flags & 2 else 'hit')
                 if (runner and runner.pending is not None and source == session.uid and
                         target == runner.target and runner.current[0] == 'item'):
-                    if _attack == 3 and ammo == 0 and flags & 2 and runner.stun_effect == 7:
-                        # The generic rocket result has no item ID. Require
-                        # the matching inventory confirmation on this attempt.
-                        self._rocket_miss = runner.pending
-                    elif ammo == runner.current[1]:
+                    if _attack == 3 and ammo == 0 and runner.stun_effect == 7:
+                        # Anonymous rocket results require a matching quantity
+                        # confirmation, regardless of packet ordering.
+                        if flags & 2:
+                            self._rocket_miss = runner.pending
+                        elif self._overlap == runner.pending:
+                            self._rocket_hit = runner.pending
+                    elif ammo == runner.current[1] and (_attack == 3 or runner.stun_effect != 7):
                         if flags & 2:
                             self._resolve(session, now, 'miss')
+                        elif self._overlap == runner.pending:
+                            self._resolve(session, now, 'hit')
                         elif runner.stun_effect is not None:
                             # Damage alone cannot prove application of control.
                             self._resolve(session, now, 'active')
@@ -598,9 +610,11 @@ class Arena:
                     self._counter_seen = True
                 self.last_hit = now
         runner = self.runner
-        if (runner and runner.pending is not None and runner.accepted and
-                self._rocket_miss == runner.pending):
-            self._resolve(session, now, 'miss')
+        if runner and runner.pending is not None and runner.accepted:
+            if self._rocket_miss == runner.pending:
+                self._resolve(session, now, 'miss')
+            elif self._rocket_hit == self._overlap == runner.pending:
+                self._resolve(session, now, 'hit')
         return candidate
 
     async def react_locked(self, session, records, now):
@@ -613,7 +627,7 @@ class Arena:
             self.direction, source = opening
             self.runner = self._runners[self.direction]
             self.action = self.runner.rows[0][:2]
-            self._rocket_miss = None
+            self._rocket_miss = self._rocket_hit = self._overlap = None
             self.last_timeout = None
             self.source = source
             self.episode += 1
@@ -651,6 +665,10 @@ class Arena:
             self.enabled = False
         self.action = kind, ident
         self.result = 'series_sent'
+        if runner is self.runner:
+            self._rocket_miss = self._rocket_hit = None
+            self._overlap = (event['serial'] if runner.stun_effect == 7
+                             and 7 in self.effects.get(target, ()) else None)
         result = await session._inject_locked(messages, 'arena')
         if not result.get('ok'):
             self._finish(session, 'failed')
@@ -693,14 +711,14 @@ class Arena:
             return
         if self._waiting_allowed(now):
             target = self.runner.target
-            key = (target, self._moon_ends[target])
+            key = (target, self.effect_seen_ms[target][1])
             if key != self._wait_key:
                 self._wait_key = key
                 self._wait_run = ArenaSeries(self._wait_profile, CATALOG)
                 self._wait_run.begin(now * 1000, target)
             if self._wait_run and self._wait_run.target:
                 await self._drive_steps(session, now, self._wait_run)
-        else:
+        elif not self.runner.waiting:
             self._wait_run = None
         self._schedule(session)
 

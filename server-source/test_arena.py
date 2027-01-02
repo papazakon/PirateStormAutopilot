@@ -463,20 +463,50 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await batch(802)
         self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
 
-    async def test_shield_and_unknown_age_do_not_start_wait_actions(self):
+    async def test_only_unknown_moon_starts_wait_until_actual_removal(self):
         batch = self.wait_case(new_arena_profile()['steps'][0])
         await batch(0, effect_on(42,6), hit(42))
-        await batch(300, entity(42,True),effect_on(42,1),effect_off(42,6))
-        await batch(500)
         self.assertFalse(self.out)
-        await batch(600,effect_off(42,1))
-        self.assertEqual(self.out,[(1130,struct.pack('>h',59))])
+        await batch(300, entity(42,True),effect_on(42,1),effect_off(42,6))
+        self.assertIsNone(self.a._moon_ends[42])
+        self.assertEqual(self.out,[(1130,struct.pack('>h',46))])
+        await batch(500,(1133,struct.pack('>hi',46,9)))
+        await batch(1100,effect_off(42,1))
+        self.assertEqual(len(self.out),1)
+        await batch(1102)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
+    async def test_refresh_extends_known_window_without_restarting_wait_list(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(shield,dict(shield,id=25,delay_ms=9500))
+        await batch(0,effect_on(42,1),hit(42))
+        await batch(50,(1133,struct.pack('>hi',46,9)))
+        await batch(9300)
+        await batch(9400,effect_on(42,1))
+        await batch(9501)
+        await batch(10002)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (46,25)])
+        await batch(10100,(1133,struct.pack('>hi',25,8)))
+        await batch(10500,effect_off(42,1))
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',59)))
+
+    async def test_unknown_moon_resumes_after_own_stun_and_stops_on_release(self):
+        shield = new_arena_profile()['steps'][0]
+        batch = self.wait_case(shield,dict(shield,id=25),dict(shield,id=62))
+        await batch(0,entity(42,True),effect_on(42,1),effect_on(7,53),hit(42))
+        self.assertFalse(self.out)
+        await batch(9400,effect_off(7,53))
+        await batch(9450,(1133,struct.pack('>hi',46,8)))
+        await batch(10202)
+        await batch(10250,effect_off(42,1))
+        await batch(11004)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (46,25,59)])
 
     async def test_preexisting_effects_keep_original_age_across_enable_and_repeats(self):
         t = time.monotonic()
         self.a.observe([effect_on(42,1),effect_on(44,7)],self.s,t-9.5)
         batch = self.wait_case(new_arena_profile()['steps'][0])
-        await batch(0, effect_on(42,1),hit(42))
+        await batch(0, entity(42,True),effect_on(42,1),hit(42))
         self.assertFalse(self.out)
         self.assertAlmostEqual(self.a.effect_seen_ms[42][1],(t-9.5)*1000)
         self.assertIn(7,self.a.effects[44])
@@ -747,6 +777,36 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
         await batch(900, effect_on(42, 7))
         self.assertEqual(self.a.runner.current[:2], ('item', 46))
         self.assertIsNone(self.a.last_timeout)
+
+    async def test_overlapping_stun_accepts_identified_hit_without_refresh(self):
+        shield,eagle,shock,mine = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[dict(eagle,delay_ms=0),priority_step(shock,mine,delay=801),shield])
+        await batch(0,hit(42))
+        await batch(60,effect_on(42,7))
+        await batch(802)
+        await batch(901,(1025,struct.pack('>IIBhBiB',7,42,3,82,2,100,0)))
+        await batch(1604)
+        self.assertEqual(self.out,[(1130,struct.pack('>h',i)) for i in (59,82,46)])
+
+    async def test_overlapping_stun_anonymous_hit_needs_own_item_confirmation(self):
+        shield,eagle,shock,_ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[priority_step(eagle,shock),shield])
+        await batch(0,effect_on(42,7),hit(42))
+        await batch(20,(1025,struct.pack('>IIBhBiB',7,42,3,0,2,100,0)))
+        await batch(30,(1133,struct.pack('>hi',82,8)))
+        self.assertIsNotNone(self.a.runner.pending)
+        await batch(40,(1133,struct.pack('>hi',59,8)))
+        await batch(802)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',46)))
+
+    async def test_overlapping_stun_explicit_miss_uses_fallback(self):
+        shield,eagle,shock,_ = new_arena_profile()['steps']
+        batch = self.stun_case(steps=[priority_step(eagle,shock),shield])
+        await batch(0,effect_on(42,7),hit(42))
+        await batch(30,(1133,struct.pack('>hi',59,8)))
+        await batch(40,(1025,struct.pack('>IIBhBiB',7,42,3,0,2,100,2)))
+        await batch(802)
+        self.assertEqual(self.out[-1],(1130,struct.pack('>h',82)))
 
     async def test_impact_without_effect_does_not_count_as_stun(self):
         shield, eagle, shock, _ = new_arena_profile()['steps']

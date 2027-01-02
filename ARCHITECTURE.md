@@ -20,18 +20,24 @@ Implemented in the current source:
   one primary series for that opponent. Changing the inactive list cannot
   reinterpret a pending result. The counter belongs to incoming only.
 - Each step owns its own delay and a primary action plus optional alternatives.
+  Keep the three control items separate from ordinary alternatives in both
+  directions. After a skip, keep the next delay relative to the last actual
+  non-rejected write. Before the first write, try the next usable step now.
   Never move actions between steps. Recheck availability in priority order
   at each dispatch opportunity. A missing item, personal cooldown or invalid
   range costs no shared window. Only control items wait for a target effect
   (59 and 82 use effect 7, mine 119 uses effect 53). After a miss, reconsider
   unspent options including a formerly distant mine at the next shared window.
   One successful action completes the step. Guard checks concern only those
-  three items. Own stun always gates every list and counter.
+  three items. A rocket sent over existing effect 7 can also use its hit
+  result. Anonymous hits need matching consumption. Own stun gates all lists.
 - Record visible effect events even when the arena is disabled. Effects 1
   and 6 require explicit removal for guarded controls. Only a known onset
   of effect 1 gives the optional waiting list a ten-second estimated budget.
   Reserve the final shared gap (default 801 ms). A sighting with an already
-  active effect has unknown age. Never derive an expiry from it. The timer
+  active effect has unknown age. Run optional steps without reserving the
+  tail until removal. A standalone reactivation renews the estimate without
+  restarting that list. A repeated snapshot does not renew it. The timer
   does not release a guard. Early removal cancels optional work immediately,
   preserving any already consumed shared interval. Ordinary primary actions
   continue normally until an eligible guarded control actually has to wait.

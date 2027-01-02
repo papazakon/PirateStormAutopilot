@@ -134,6 +134,8 @@ def check_arena_profile(profile, catalog):
                     or type(option["guard"]) is not bool
                     or radius is not None and (type(radius) is not int or not 1 <= radius <= 10000)):
                 raise ValueError("Неверный или повторяющийся вариант")
+            if ((name, number) in STUN_ITEMS) != ((kind, ident) in STUN_ITEMS):
+                raise ValueError("Ослепления и обычные действия должны быть в разных шагах")
             seen.add((name, number))
             clean[-1].setdefault("alternatives", []).append(dict(
                 option, guard=option["guard"] and (name, number) in STUN_ITEMS))
@@ -162,7 +164,7 @@ class ArenaSeries:
         self._late_stun = None
         self.target = self.pending = self.deadline = None
         self.index = self.tries = 0
-        self.started = self.sent = None
+        self.started = self.sent = self.anchor = None
         self.interval = None
         self.waiting = self.counter_done = False
         self.until = None
@@ -214,11 +216,19 @@ class ArenaSeries:
                 and self.deadline is not None and now >= self.deadline):
             self.priority = next(i for i in range(self.priority + 1) if i not in self._spent)
 
-    def _success(self, sent):
+    def _advance_slot(self, sent=None):
+        # Unavailable slots contribute no time. A fired attempt (even a
+        # miss) consumes a window, unlike a rejected or skipped action.
+        if sent is not None:
+            self.anchor = sent
         following = self.index + 1
         delay = (max(self.profile["gap_ms"], self.rows[following][2])
                  if following < len(self.rows) else 0)
-        self._next(sent + delay, "hit")
+        if self.anchor is None:
+            # No real action yet. The first usable option can start now.
+            self._next(self.started)
+        else:
+            self._next(self.anchor + delay, "step")
 
     def late_stun(self, target, effect):
         # A delayed effect can cancel a replacement up to its actual dispatch.
@@ -228,7 +238,7 @@ class ArenaSeries:
         if effect != expected:
             return False
         self._late_stun = None
-        self._success(sent)
+        self._advance_slot(sent)
         return True
 
     def reserved(self, now):
@@ -254,8 +264,8 @@ class ArenaSeries:
         elif self.current is not None and not self.tries:
             if self.interval:
                 gap = self.profile["gap_ms"]
-                delay = max(gap, self.rows[self.index][2]) if self.interval == "hit" else gap
-                self.deadline = self.sent + delay
+                delay = max(gap, self.rows[self.index][2]) if self.interval == "step" else gap
+                self.deadline = self.anchor + delay
             elif self.index == 0:
                 self.deadline = self.started + self.rows[0][2]
         # A guard edit can release a wait without another incoming event.
@@ -313,7 +323,7 @@ class ArenaSeries:
         # Create the counter while the attacker is still retained. If the
         # skipped row is the only row, _next keeps the series alive until the
         # counter result arrives instead of building a packet with target None.
-        self._next(now)
+        self._advance_slot()
         return actions
 
     def resolve_counter(self, now, serial, target, result, *, defer_retry=False):
@@ -370,15 +380,17 @@ class ArenaSeries:
             self._spent.add(self.priority)
             if self._fallback(now, None):
                 return "advanced"
-            self._next(now)
-            self.bypass_global_once = self.target is not None
+            self._advance_slot()
+            if self.deadline is not None:
+                self.deadline = max(now, self.deadline)
             return "skipped" if self.target is not None else "done"
         if result == "miss":
+            self.anchor = sent
             due = sent + self.profile["gap_ms"]
             if self.stun_effect is None or not self._fallback(due, "gap", rescan=True):
-                self._next(due, "gap")
+                self._advance_slot(sent)
             return "advanced" if self.target is not None else "done"
-        self._success(sent)
+        self._advance_slot(sent)
         return "advanced" if self.target is not None else "done"
 
     def advance(self, now, *, distance=None, effects=None, ammo=None, available=True,
@@ -439,12 +451,13 @@ class ArenaSeries:
                           if self.accepted else "stun_unconfirmed")
                 actions.append({"event": "skip", "at": now, "slot": slot,
                                 "reason": reason, "action": self.current[:2]})
+                self.anchor = sent
                 previous = (self.stun_effect, sent) if self.stun_effect else None
                 if self.stun_effect is not None and self._fallback(due, interval, rescan=True):
                     self._late_stun = previous
                     actions[-1]["replacement"] = self.current[:2]
                 else:
-                    self._next(due, interval)
+                    self._advance_slot(sent)
             elif not self.stunned:
                 self.resolve(now, serial, target, "timeout")
             return actions

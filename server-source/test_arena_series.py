@@ -90,7 +90,7 @@ class SeriesTests(unittest.TestCase):
     def test_missing_and_cooldown_do_not_consume_window(self):
         shield, eagle, shock, mine = new_arena_profile()['steps']
         order = dict(shield, kind='order', id=1, guard=True)
-        runner = self.make(steps=[self.slot(shield, mine, order), eagle])
+        runner = self.make(steps=[self.slot(shield, dict(shield, id=7), order), eagle])
         self.advance(0, personal_ready_at=10000)
         self.advance(0, missing=True)
         self.assertFalse(self.advance(0, own_effects={7}))
@@ -102,7 +102,7 @@ class SeriesTests(unittest.TestCase):
     def test_normal_rocket_quantity_is_success_without_effect(self):
         shield, eagle, shock, mine = new_arena_profile()['steps']
         normal = dict(eagle, id=7)
-        runner = self.make(steps=[self.slot(normal, eagle),shield])
+        runner = self.make(steps=[self.slot(normal, dict(shield,kind="order",id=1)),shield])
         self.cast(0, 7, 'active', effects={1: None})
         self.assertEqual(runner.index,1)
         self.cast(801,46)
@@ -140,13 +140,53 @@ class SeriesTests(unittest.TestCase):
         self.cast(0,46)
         self.cast(801,59)
 
+    def test_stuns_and_normal_actions_cannot_mix_in_either_direction(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        for control in (eagle, shock, mine):
+            for regular in (shield, dict(shield,kind='order',id=1), dict(shield,id=7)):
+                for pair in ((control, regular), (regular, control)):
+                    with self.assertRaisesRegex(ValueError, 'разных шагах'):
+                        self.make(steps=[self.slot(*pair)])
+
     def test_refused_variant_cannot_reappear_on_refresh(self):
         shield, eagle, shock, _ = new_arena_profile()['steps']
-        runner = self.make(steps=[self.slot(shield,eagle,shock)],step_retries=0)
+        runner = self.make(steps=[self.slot(shield,dict(shield,id=7))],step_retries=0)
         self.cast(0,46,'refused')
         runner.refresh_priority(5)
-        self.cast(5,59)
+        self.cast(5,7)
         self.assertIsNone(runner.target)
+
+    def test_skipped_groups_use_previous_real_write_without_adding_delays(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        for next_delay in (801,1000,2000):
+            control = self.slot(mine,eagle,shock,delay=1000)
+            runner = self.make(steps=[shield,control,control,dict(shield,delay_ms=next_delay)])
+            event = self.advance(0)[0]
+            runner.mark_dispatched(event['serial'],123,73)
+            runner.resolve(100,event['serial'],123,'active')
+            self.assertFalse(self.advance(1072, missing=True))
+            for _ in range(6):
+                self.assertEqual(self.advance(1073,missing=True)[0]['event'],'skip')
+            if next_delay > 1000:
+                self.assertFalse(self.advance(2072))
+            self.cast(73+max(1000,next_delay),46)
+
+    def test_final_refusal_with_outstanding_counter_preserves_only_counter(self):
+        shield = new_arena_profile()['steps'][0]
+        runner = self.make(steps=[shield],counter=True,step_retries=0)
+        step, shot = self.advance(0)
+        runner.resolve(10,step['serial'],123,'refused')
+        self.assertIsNone(runner.deadline)
+        runner.resolve_counter(20,shot['serial'],123,'hit')
+        self.assertIsNone(runner.target)
+
+    def test_equal_gap_skip_and_first_skip_add_no_time(self):
+        shield, eagle, shock, mine = new_arena_profile()['steps']
+        self.make(steps=[shield,dict(eagle,delay_ms=2000),dict(shock,delay_ms=801),shield])
+        self.advance(0,missing=True)
+        self.cast(0,59)
+        self.advance(801,missing=True)
+        self.cast(801,46)
 
     def test_generic_skip_multiple_slots_and_recheck_same_options_later(self):
         shield, eagle, shock, mine = new_arena_profile()['steps']
@@ -213,7 +253,8 @@ class SeriesTests(unittest.TestCase):
         events = self.advance(1301)
         self.assertEqual([e['event'] for e in events], ['timeout', 'skip'])
         self.assertEqual(self.advance(1601), [])
-        self.cast(1602, 82)
+        self.assertFalse(self.advance(3800))
+        self.cast(3801, 82)
 
     def test_personal_cooldown_skips_even_while_stunned_and_guarded(self):
         rocket = dict(new_arena_profile()['steps'][1], delay_ms=0)
@@ -244,14 +285,14 @@ class SeriesTests(unittest.TestCase):
         retry = self.advance(500)[0]
         self.assertEqual((retry["event"], retry["attempt"]), ("cast", 2))
 
-    def test_miss_advances_at_shared_window_instead_of_long_delay(self):
+    def test_exhausted_miss_uses_next_slot_delay(self):
         self.make()
         self.cast(0, 46)
         missile = self.advance(801)[0]
         self.assertEqual(self.runner.resolve(900, missile["serial"], 123, "miss"), "advanced")
-        self.assertEqual(self.runner.deadline, 1602)
-        self.assertEqual(self.advance(1601), [])
-        self.assertEqual(self.advance(1602)[0]["action"], ("item", 82))
+        self.assertEqual(self.runner.deadline, 3801)
+        self.assertEqual(self.advance(3800), [])
+        self.assertEqual(self.advance(3801)[0]["action"], ("item", 82))
 
     def test_successful_impact_uses_configured_delay(self):
         self.make()
