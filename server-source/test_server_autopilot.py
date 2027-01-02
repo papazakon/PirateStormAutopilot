@@ -56,10 +56,10 @@ def settings(**changes):
 class ConfigTests(unittest.TestCase):
     def test_defaults_match_existing_client_delays(self):
         value = validate_autopilot_config()
-        self.assertEqual(value['target_acquire_ms'], [400, 700])
-        self.assertEqual(value['target_switch_ms'], [400, 700])
-        self.assertEqual(value['attack_retry_ms'], [100, 200])
-        self.assertEqual(value['chest_pass_distance'], [240, 360])
+        self.assertEqual(value['target_acquire_ms'], [500, 700])
+        self.assertEqual(value['target_switch_ms'], [500, 700])
+        self.assertEqual(value['attack_retry_ms'], [100, 300])
+        self.assertEqual(value['chest_pass_distance'], [1, 360])
         self.assertEqual(value['idle_chance_percent'], 5)
 
     def test_zero_target_delay_and_equal_bounds_are_valid(self):

@@ -11,6 +11,20 @@ class AutopilotSettingsTests(unittest.TestCase):
         self.assertEqual(normalize_autopilot_settings({}),
                          DEFAULT_AUTOPILOT_SETTINGS)
 
+    def test_snowy_defaults_apply_only_to_missing_ranges(self):
+        previous = dict(target_acquire_ms=[400, 700], target_switch_ms=[400, 700],
+                        attack_retry_ms=[100, 200], chest_pass_distance=[240, 360])
+        current = dict(target_acquire_ms=[500, 700], target_switch_ms=[500, 700],
+                       attack_retry_ms=[100, 300], chest_pass_distance=[1, 360])
+        for field in current:
+            with self.subTest(field=field):
+                partial = previous.copy()
+                del partial[field]
+                restored = normalize_autopilot_settings(partial)
+                self.assertEqual(restored[field], current[field])
+                self.assertEqual({k: restored[k] for k in partial}, partial)
+                self.assertEqual(normalize_autopilot_settings(restored), restored)
+
     def test_idle_default_varies_without_shrinking_the_route(self):
         rng = random.Random(39)
         value = normalize_autopilot_settings({'patrol_radius': [420, 1050]})
@@ -57,8 +71,8 @@ class AutopilotSettingsTests(unittest.TestCase):
         for chance in range(101):
             settings = normalize_autopilot_settings({'idle_chance_percent': chance})
             self.assertEqual(settings['idle_chance_percent'], chance)
-            self.assertEqual(settings['target_acquire_ms'], [400, 700])
-            self.assertEqual(settings['target_switch_ms'], [400, 700])
+            self.assertEqual(settings['target_acquire_ms'], [500, 700])
+            self.assertEqual(settings['target_switch_ms'], [500, 700])
 
     def test_zero_target_delay_means_immediate(self):
         value = default_autopilot_settings()
@@ -95,7 +109,7 @@ class AutopilotSettingsTests(unittest.TestCase):
     def test_default_factory_does_not_share_mutable_ranges(self):
         value = default_autopilot_settings()
         value['target_switch_ms'][0] = 0
-        self.assertEqual(DEFAULT_AUTOPILOT_SETTINGS['target_switch_ms'][0], 400)
+        self.assertEqual(DEFAULT_AUTOPILOT_SETTINGS['target_switch_ms'][0], 500)
 
 
 if __name__ == '__main__':

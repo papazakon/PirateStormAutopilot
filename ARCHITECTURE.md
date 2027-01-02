@@ -6,7 +6,7 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.47` is `2027.01.01.46`.
+The release baseline for `2027.01.02.48` is `2027.01.02.47`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.

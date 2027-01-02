@@ -15,11 +15,11 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     'schema': 1,
     # Keep the existing wire key for old clients. One adaptive policy.
     'bonus_strategy': 'fast_center',
-    # Existing Snowy Ballad timings from the verified client.
+    # Snowy Ballad ranges for new profiles and missing fields.
     'map_ready_ms': [1000, 1500],
-    'target_acquire_ms': [400, 700],
-    'target_switch_ms': [400, 700],
-    'attack_retry_ms': [100, 200],
+    'target_acquire_ms': [500, 700],
+    'target_switch_ms': [500, 700],
+    'attack_retry_ms': [100, 300],
     # New bounded movement policy.  An idle pause is considered only when
     # neither a live target nor a collectible chest needs attention.
     'idle_ms': [350, 1200],
@@ -30,7 +30,7 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     # Continue a chest route beyond the pickup point.  This avoids stopping
     # on the edge of the server pickup radius and makes consecutive routes
     # flow into one another instead of producing a rigid stop-start pattern.
-    'chest_pass_distance': [240, 360],
+    'chest_pass_distance': [1, 360],
     # Retained in schema 1 only so existing settings files and older VPS
     # profiles keep loading.  The universal Snowy Ballad policy does not use
     # either value as a movement or loot boundary.
