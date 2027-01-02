@@ -10,6 +10,31 @@ STUN_EFFECTS = frozenset((7, 53))
 STUN_ITEMS = {("item", 59): 7, ("item", 82): 7, ("item", 119): 53}
 
 
+def arena_guild_tag(value):
+    """Canonical display tag. Brackets are a client-side decoration."""
+    if type(value) is not str:
+        raise ValueError("Нужен тег гильдии")
+    tag = value.strip()
+    if tag.startswith("[") and tag.endswith("]"):
+        tag = tag[1:-1].strip()
+    if (not tag or not tag.isprintable() or any(c in tag for c in "[]")
+            or len(tag.encode('utf8')) > 80):
+        raise ValueError("Неверный тег гильдии")
+    return tag
+
+
+def arena_exclusions(values):
+    if type(values) is not list:
+        raise ValueError("Нужен список тегов")
+    tags = {}
+    for value in values:
+        tag = arena_guild_tag(value)
+        tags.setdefault(tag.casefold(), tag)
+    if len(tags) > 256:
+        raise ValueError("Можно добавить до 256 гильдий")
+    return list(tags.values())
+
+
 def _step(kind, ident, delay_ms, guard=False, radius=None, opening="wait"):
     return {"kind": kind, "id": ident, "delay_ms": delay_ms,
             "guard": guard, "radius": radius, "opening": opening}

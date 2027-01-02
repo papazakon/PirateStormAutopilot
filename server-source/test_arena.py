@@ -39,6 +39,12 @@ def effect_off(uid, effect):
     return 1082, struct.pack('>IB', uid, effect)
 
 
+def guild_ship(uid, tag):
+    name = 'Корабль'.encode()
+    return 1012, (struct.pack('>IHHBiiH',uid,0,1,0,100,100,len(name))+name+
+                  struct.pack('>hBiibH',0,1,0,0,0,len(tag))+tag+struct.pack('>hhh',0,50,50))
+
+
 def entity(uid, human):
     return 1012, struct.pack('>IHHBiiHhBiibHhhh', uid, 0, 1, 0, 100, 100, 0, 0,
                              int(human), 0, 0, 0, 0, 1, 50, 50)
@@ -321,6 +327,75 @@ class TestArena(unittest.IsolatedAsyncioTestCase):
             clock[0] = base + ms / 1000
             await self.a.react_locked(self.s, records, clock[0])
         return data, batch
+
+    async def test_guild_read_while_disabled_and_reset_on_exit(self):
+        own = (1004,struct.pack('>BIH',1,656,3)+b'TRV'+bytes(4))
+        await self.a.react_locked(self.s,[own,guild_ship(42,b'EFR')],1)
+        self.assertEqual(self.a.status()['own_guild'],'TRV')
+        self.assertEqual(self.a.ship_guilds[42],'EFR')
+        self.a.observe([(1014,struct.pack('>I',42))],self.s,2)
+        self.assertNotIn(42,self.a.ship_guilds)
+        self.a.observe([guild_ship(43,b'WCB'),(1107,b'')],self.s,3)
+        self.assertEqual(self.a.ship_guilds,{})
+        self.assertEqual(self.a.own_guild,'TRV')
+        self.a.observe([(1004,bytes(11))],self.s,4)
+        self.assertEqual(self.a.own_guild,'')
+
+    async def test_excluded_shots_do_not_consume_first_shot_single_or_counter(self):
+        shield,eagle,_,_=new_arena_profile()['steps']
+        data,batch=self.dual([dict(eagle,delay_ms=0)],[shield],single=True,
+                             excluded_guilds=[' [eFr] ','EFR','trv'])
+        data['series_profile']['counter']=True
+        self.a.configure(dict(data,revision=2))
+        await batch(0,guild_ship(42,b'EFR'),guild_ship(40,b'TRV'),hit(42),hit(7,40))
+        self.assertEqual(self.out,[])
+        self.assertTrue(self.a.enabled)
+        self.assertIsNone(self.a.last_hit)
+        await batch(1,guild_ship(43,b''),hit(7,43))
+        self.assertEqual(self.a.direction,'outgoing')
+        self.assertEqual(self.out,[(1130,struct.pack('>h',46))])
+
+    async def test_guild_filter_unknown_and_bad_tag_then_other_player_same_batch(self):
+        shield = new_arena_profile()['steps'][0]
+        _,batch=self.dual([shield],[shield],excluded_guilds=['TRV'])
+        await batch(0,hit(42),guild_ship(42,bytes([255])),hit(42))
+        self.assertEqual(self.out,[])
+        await batch(1,guild_ship(42,b'TRV'),hit(42),guild_ship(43,b'TRV2'),hit(43))
+        self.assertEqual(self.a.source,43)
+        self.assertEqual(len(self.out),1)
+
+    async def test_exclude_mid_wait_cancels_both_lists_without_disarming(self):
+        shield,eagle,_,_=new_arena_profile()['steps']
+        data,batch=self.dual([dict(eagle,delay_ms=0)],[shield],single=True,
+                             trigger_waiting=True,
+                             waiting_profile=dict(new_arena_profile(),steps=[dict(shield,delay_ms=400)]))
+        await batch(0,guild_ship(42,b'TRV'),effect_on(42,1),hit(42))
+        self.assertIsNotNone(self.a._wait_run)
+        self.a.configure(dict(data,revision=2,excluded_guilds=['[trv]']),session=self.s)
+        self.assertIsNone(self.a.timer)
+        self.assertIsNone(self.a._wait_run)
+        self.assertTrue(self.a.enabled)
+        await batch(500,effect_off(42,1),hit(42))
+        self.assertFalse(self.out)
+        await batch(502,guild_ship(45,b'ABC'),hit(7,45))
+        self.assertEqual(self.out,[(1130,struct.pack('>h',46))])
+
+    async def test_tag_changes_while_running_no_stale_retry_or_history(self):
+        shield = new_arena_profile()['steps'][0]
+        data,batch=self.dual([shield],[shield],excluded_guilds=['TRV'])
+        await batch(0,guild_ship(42,b'ABC'),hit(42))
+        await batch(25,guild_ship(42,b'TRV'))
+        await batch(600)
+        self.assertEqual(len(self.out),1)
+        self.assertIsNone(self.a.source)
+        with self.assertRaises(ValueError):
+            self.a.configure(dict(data,revision=2,excluded_guilds=['[]']),session=self.s)
+        self.assertEqual(self.a.revision,1)
+        await batch(700,hit(42))
+        self.assertEqual(len(self.out),1)
+        self.a.configure(dict(data,revision=2,excluded_guilds=[]),session=self.s)
+        await batch(800,hit(42))
+        self.assertEqual(len(self.out),2)
 
     async def test_first_shot_wins_in_both_directions_even_after_completion(self):
         shield = new_arena_profile()['steps'][0]

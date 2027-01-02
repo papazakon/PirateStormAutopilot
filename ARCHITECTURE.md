@@ -6,13 +6,20 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.52` is `2027.01.02.51`.
+The release baseline for `2027.01.02.53` is `2027.01.02.52`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
 
+- Arena .53 reads the current guild from message 1004 and visible ship tags
+  from 1012. Guild tags belong to the current session. Clear ship entries on
+  removal or map change. Only manually selected exclusions persist. Match
+  exact case-folded tags without display brackets. With a nonempty filter
+  skip unknown ships until identified, allow confirmed guildless ships and
+  cancel pending work on live exclusion without consuming the one-shot.
+  Never filter manual commands or change other automation modules.
 - Arena 2027.01.02.52 requires the matching relay for dual triggers and priorities.
   Keep the original incoming series as series_profile. outgoing_profile is a
   detached initial copy with no counter. waiting_profile starts empty. Both

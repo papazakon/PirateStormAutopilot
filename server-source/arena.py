@@ -7,12 +7,12 @@ import time
 from math import hypot, isfinite
 
 if __package__:
-    from .arena_series import ArenaSeries, STUN_EFFECTS, STUN_ITEMS, check_arena_profile, new_arena_profile
+    from .arena_series import arena_exclusions, arena_guild_tag, ArenaSeries, STUN_EFFECTS, STUN_ITEMS, check_arena_profile, new_arena_profile
     from .finisher import ROCKET_IDS
     from .group_controller import ITEM_IDS, ORDER_NAMES, ORDER_NEEDS_TARGET
     from .repair_distance import _position, _route
 else:
-    from arena_series import ArenaSeries, STUN_EFFECTS, STUN_ITEMS, check_arena_profile, new_arena_profile
+    from arena_series import arena_exclusions, arena_guild_tag, ArenaSeries, STUN_EFFECTS, STUN_ITEMS, check_arena_profile, new_arena_profile
     from finisher import ROCKET_IDS
     from group_controller import ITEM_IDS, ORDER_NAMES, ORDER_NEEDS_TARGET
     from repair_distance import _position, _route
@@ -39,6 +39,21 @@ def _arena_position(route, now):
     return _position(route, now)
 
 
+def _ship_guild(body, offset, tail):
+    """A valid empty UTF field means no guild. Malformed data is unknown."""
+    if len(body) < offset + 2 + tail:
+        return None
+    size = int.from_bytes(body[offset:offset+2], 'big')
+    if size > 80 or len(body) != offset + 2 + size + tail:
+        return None
+    if not size:
+        return ''
+    try:
+        return arena_guild_tag(body[offset+2:offset+2+size].decode('utf8'))
+    except ValueError:
+        return None
+
+
 class Arena:
     QUIET = 5.0
     MOON_WINDOW_MS = 10000
@@ -49,6 +64,9 @@ class Arena:
         self.effects = {}
         self.effect_seen_ms = {}
         self._moon_ends = {}
+        self.own_guild = None
+        self.ship_guilds = {}
+        self.excluded_guilds = frozenset()
         self._wait_profile = None
         self._wait_run = self._wait_key = None
         self._wait_gap_until = 0.0
@@ -114,10 +132,26 @@ class Arena:
             log('arena_' + event, session=session.id, revision=self.revision,
                 episode=self.episode, action=self.action, attempt=self.attempt, **fields)
 
+    def _guild_blocked(self, target):
+        if not self.excluded_guilds:
+            return False
+        tag = self.ship_guilds.get(target)
+        # With filtering on, never start on an unidentified ship. A known
+        # empty tag is eligible, as is a known NPC in non-player-only mode.
+        return tag is None or tag.casefold() in self.excluded_guilds
+
+    def _drop_excluded(self):
+        if self.source is not None and self._guild_blocked(self.source):
+            self.close()
+            self.result = 'ready'
+            self.reason = 'guild_filter'
+            self.last_hit = self._opponent = self.direction = None
+
     def configure(self, data, *, session=None):
         revision = int(data['revision'])
         if revision <= self.revision:
             return self.status()
+        excluded = frozenset(tag.casefold() for tag in arena_exclusions(data.get('excluded_guilds', [])))
         supplied = data.get('series_profile')
         outgoing = data.get('outgoing_profile')
         wait_on = data.get('trigger_waiting', False)
@@ -153,6 +187,7 @@ class Arena:
             self.result = 'off'
             self.action = self.runner = self.reason = None
             self._runners = {}
+            self.excluded_guilds = excluded
             self._wait_profile = None
             self._opponent = self.direction = None
             self.last_hit = self.last_timeout = self.quantity = None
@@ -194,6 +229,8 @@ class Arena:
         # Install both validated profiles together. Only the active side may
         # update the current episode. Editing the other side cannot restart it.
         live = session is not None and self.enabled and data['enabled'] is True
+        self.excluded_guilds = excluded
+        self._drop_excluded()
         self._runners = runners
         if self._wait_run and wait_profile is not None:
             updated = ArenaSeries(wait_profile, CATALOG)
@@ -249,7 +286,7 @@ class Arena:
             reason=self.reason,
             series_index=(runner.index if runner and runner.target is not None else None),
             series_target=(runner.target if runner else None),
-            series_direction=self.direction,
+            series_direction=self.direction, own_guild=self.own_guild,
             trigger_incoming='incoming' in self._runners,
             trigger_outgoing='outgoing' in self._runners,
             trigger_waiting=self._wait_profile is not None,
@@ -518,6 +555,7 @@ class Arena:
                 if self.source:
                     self._finish(session, 'cancelled', cause='harbor')
                 self.players.clear()
+                self.ship_guilds.clear()
                 self.effects.clear()
                 self.effect_seen_ms.clear()
                 self._moon_ends.clear()
@@ -527,6 +565,7 @@ class Arena:
             elif kind in (1014, 1031) and len(body) >= 4:
                 removed, = struct.unpack_from('>I', body)
                 self.players.discard(removed)
+                self.ship_guilds.pop(removed,None)
                 self.effects.pop(removed, None)
                 self.effect_seen_ms.pop(removed, None)
                 self._moon_ends.pop(removed, None)
@@ -542,12 +581,23 @@ class Arena:
                     candidate = None
                 if self.source == removed:
                     self._finish(session, 'cancelled', cause='target_removed')
-            elif kind == 1012 and len(body) >= 22:
+            elif kind == 1004:
+                self.own_guild = _ship_guild(body, 5, 4)
+            elif kind == 1012 and len(body) >= 4:
+                ship = int.from_bytes(body[:4], 'big')
+                self.ship_guilds.pop(ship, None)
+                self.players.discard(ship)
+                if len(body) < 22:
+                    continue
                 uid, entity = struct.unpack_from('>IH', body)
                 flags = 21 + int.from_bytes(body[17:19], 'big')
-                self.players.discard(uid)
                 if entity == 0 and flags < len(body) and body[flags] & 1:
                     self.players.add(uid)
+                    tag = _ship_guild(body, flags + 10, 6)
+                    if tag is not None:
+                        self.ship_guilds[uid] = tag
+                elif flags < len(body):
+                    self.ship_guilds[uid] = ''
 
             if kind in (1580, 1131, 1133):
                 self._response(session, kind, body, now)
@@ -600,6 +650,8 @@ class Arena:
                     runner.counter_done = True
                 if not self.enabled or side not in self._runners:
                     continue
+                if self._guild_blocked(opponent):
+                    continue
                 if session.in_harbor is not False or (self.players_only and opponent not in self.players):
                     if now - getattr(self, 'last_skip', -10) >= 1:
                         self._log(session, 'skipped', cause='harbor_or_unknown'
@@ -622,6 +674,11 @@ class Arena:
                 self._resolve(session, now, 'miss')
             elif self._rocket_hit == self._overlap == runner.pending:
                 self._resolve(session, now, 'hit')
+        # A later entity in this same batch can change the decision.
+        if candidate and self._guild_blocked(candidate[1]):
+            self.last_hit = self._opponent = None
+            candidate = None
+        self._drop_excluded()
         return candidate
 
     async def react_locked(self, session, records, now):
@@ -711,6 +768,7 @@ class Arena:
     async def _drive(self, session, now):
         # The estimate limits optional work only. Actual effect removal always
         # releases the main series, even with no reply to a waiting action.
+        self._drop_excluded()
         if self.runner and self.runner.target not in self._moon_ends:
             self._wait_run = self._wait_key = None
         elif self.runner:
