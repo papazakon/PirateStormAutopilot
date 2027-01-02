@@ -16,6 +16,7 @@ DEFAULT_AUTOPILOT_SETTINGS = {
     # Keep the existing wire key for old clients. One adaptive policy.
     'bonus_strategy': 'fast_center',
     # Snowy Ballad ranges for new profiles and missing fields.
+    'reentry_delay_ms': [7000, 9000],
     'map_ready_ms': [1000, 1500],
     'target_acquire_ms': [500, 700],
     'target_switch_ms': [500, 700],
@@ -40,6 +41,7 @@ DEFAULT_AUTOPILOT_SETTINGS = {
 
 
 _RANGES = {
+    'reentry_delay_ms': (0, 60000),
     'map_ready_ms': (0, 60000),
     'target_acquire_ms': (0, 60000),
     'target_switch_ms': (0, 60000),

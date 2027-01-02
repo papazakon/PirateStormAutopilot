@@ -10,6 +10,11 @@ class AutopilotSettingsTests(unittest.TestCase):
     def test_missing_fields_migrate_to_documented_defaults(self):
         self.assertEqual(normalize_autopilot_settings({}),
                          DEFAULT_AUTOPILOT_SETTINGS)
+        self.assertEqual(normalize_autopilot_settings({'map_ready_ms': [5, 6]})[
+            'reentry_delay_ms'], [7000, 9000])
+        custom = normalize_autopilot_settings({'reentry_delay_ms': [7400, 7600]})
+        self.assertEqual(normalize_autopilot_settings(custom)['reentry_delay_ms'],
+                         [7400, 7600])
 
     def test_snowy_defaults_apply_only_to_missing_ranges(self):
         previous = dict(target_acquire_ms=[400, 700], target_switch_ms=[400, 700],

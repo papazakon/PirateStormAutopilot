@@ -56,6 +56,7 @@ def settings(**changes):
 class ConfigTests(unittest.TestCase):
     def test_defaults_match_existing_client_delays(self):
         value = validate_autopilot_config()
+        self.assertEqual(value['reentry_delay_ms'], [7000, 9000])
         self.assertEqual(value['target_acquire_ms'], [500, 700])
         self.assertEqual(value['target_switch_ms'], [500, 700])
         self.assertEqual(value['attack_retry_ms'], [100, 300])
@@ -523,6 +524,66 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual((returned.reason, returned.target), ('patrol', None))
         goal = struct.unpack('>hh', returned.messages[0][1])
         self.assertLessEqual(math.dist(goal, (2400, 2400)), 400)
+
+    def test_last_two_approach_after_reaction_instead_of_chasing_opposite_loot(self):
+        for count in (1, 2):
+            for delay in (500, 635, 700):
+                with self.subTest(count=count, delay=delay):
+                    world = self.world()
+                    world.wave = 9
+                    world.npcs[7].x = 4120
+                    if count == 2:
+                        world.apply(1012, object_body(8, x=3950, y=2500), 0)
+                    world.chests = {i: (2250-i, 2400+i, 0.) for i in range(20, 45)}
+                    planner = AutopilotPlanner(settings(target_acquire_ms=[delay, delay]),
+                                               random.Random(3))
+                    self.assertFalse(planner.decide(world, 0.))
+                    self.assertFalse(planner.decide(world, delay / 1000 - .001))
+                    move, = planner.decide(world, delay / 1000)
+                    self.assertEqual(move.reason, 'attack_range')
+                    self.assertGreater(planner.pending_move['goal'][0], 2400)
+
+    def test_last_target_stays_in_range_despite_outbound_accepted_route(self):
+        world = self.world()
+        world.wave = 9
+        enemy = world.npcs.pop(7)
+        world.chests = {60: (1660, 2400, 0.)}
+        planner = AutopilotPlanner(settings(), random.Random(18))
+        first, = planner.decide(world, 0)
+        self.assertEqual(first.reason, 'chest')
+        confirm_move(world, first, .04, duration=3500)
+        planner.decide(world, .04)
+        enemy.x = 3020
+        world.npcs[7] = enemy
+        commands = planner.decide(world, .26)
+        self.assertIn(('attack', 7), [(c.kind, c.target) for c in commands])
+        correction, = [c for c in commands if c.kind == 'move']
+        self.assertEqual(correction.reason, 'attack_range')
+        self.assertLess(math.dist(planner.pending_move['goal'], enemy.position(.26)),
+                        planner.attack_range)
+
+    def test_last_ship_switch_delay_also_applies_to_approach(self):
+        world = self.world()
+        world.wave = 9
+        world.apply(1012, object_body(8, x=3800, y=2390), 0)
+        planner = AutopilotPlanner(settings(target_switch_ms=[600, 600]), random.Random(8))
+        self.assertTrue(any(c.kind == 'attack' and c.target == 7
+                            for c in planner.decide(world, 0)))
+        world.npcs.pop(7)
+        self.assertFalse(planner.decide(world, .8))
+        self.assertFalse(planner.decide(world, 1.399))
+        move, = planner.decide(world, 1.4)
+        self.assertEqual((move.reason, move.target), ('attack_range', 8))
+
+    def test_pickup_on_intercept_beats_dense_opposite_cluster_after_spawn(self):
+        world = self.world()
+        world.wave = 4
+        world.npcs[7].x = 3900
+        world.chests[50] = (2500, 2400, 0.0)
+        world.chests.update({uid: (2200, 2350+uid, 0.) for uid in range(60, 85)})
+        planner = AutopilotPlanner(settings(), random.Random(34))
+        movement, = planner.decide(world, 2.)
+        self.assertEqual((movement.reason, movement.target), ('chest', 50))
 
     def test_legacy_profile_takes_pickup_on_way_to_last_enemy(self):
         world = self.world()
@@ -999,6 +1060,38 @@ class PlannerTests(unittest.TestCase):
                              for row in planner.decide(world, .10)))
         self.assertEqual(planner.move_goal, goal)
         self.assertEqual(planner.move_target, 9)
+
+    def test_long_solo_pass_keeps_lateral_margin_after_rounding(self):
+        world = self.world()
+        world.wave = 9
+        world.npcs.clear()
+        world.chests = {10: (2400, 3700, 0.)}
+        sides = set()
+        for seed in range(100):
+            planner = AutopilotPlanner(settings(chest_pass_distance=[1, 360]),
+                                       random.Random(seed))
+            move, = planner.decide(world, 0.)
+            self.assertEqual((move.reason, move.target), ('chest', 10))
+            end = struct.unpack('>hh', move.messages[0][1])
+            sides.add(end[0] > 2400)
+            gap = planner._segment_distance((2400, 3700), (2400, 2400), end)
+            self.assertGreater(gap, 0)
+            self.assertLessEqual(gap, 13)
+        self.assertEqual(sides, {True, False})
+
+    def test_intermediate_approach_preserves_firing_point_and_pickups(self):
+        pos, goal = (2400, 2400), (2400, 3950)
+        for seed in range(50):
+            planner = AutopilotPlanner(settings(), random.Random(seed))
+            def marker(point, pickups=()):
+                return planner._steering_waypoint(pos, point, pos, (4800, 4800),
+                    'attack_range', allow_edges=True, pickups=pickups)
+            self.assertEqual(marker((2400, 2700)), (2400, 2700))
+            end = marker(goal)
+            self.assertTrue(0 < abs(end[0]-2400) <= 12)
+            self.assertLess(math.dist(pos, end)+math.dist(end, goal), 1551)
+            disks = [(2364, 2700), (2436, 2700)]
+            self.assertEqual(marker(goal, disks)[0], 2400)
 
     def test_confirmed_chest_pass_varies_marker_without_losing_pickup(self):
         world = self.world()

@@ -6,12 +6,21 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.48` is `2027.01.02.47`.
+The release baseline for `2027.01.02.49` is `2027.01.02.48`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
 
 Implemented in the current source:
+
+- Ballad re-entry uses one monotonic deadline for the first attempt after
+  exit. Both the desktop tick and the recovery callback share it. The
+  `reentry_delay_ms` range defaults to 7000–9000. A lost status cannot
+  authorize entry. Initial login and confirmation retries have separate timers.
+- The last one or two visible ships take priority over detours. Preserve
+  pickups on the intercept and respect target acquisition and switch delays.
+  Keep the original pickup corridor for clusters. Validate the final marker
+  after rounding and before crossing a pickup disk.
 
 - Game HP and maximum are independent fields owned by the current login.
   Keep them across harbor transitions, clear them on every login, and never

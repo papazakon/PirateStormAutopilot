@@ -613,13 +613,18 @@ class AutopilotPlanner:
                 angle = math.radians(self.rng.uniform(3, 10))
                 back, ahead = min(180, distance * .40), min(110, distance * .08)
                 offsets = (self.rng.uniform(-back, ahead), -back, ahead, 0)
+                # On long solo approaches even 8% of the heading correction
+                # can miss the inner pickup margin. Halve it before falling
+                # back to a straight line. Keep multi-pickup corridors intact.
+                factors = ((1, -.65, .35, -.15, .08, -.04, .02, -.01, 0)
+                           if len(covered) == 1 else (1, -.65, .35, -.15, .08, 0))
                 waypoint = goal
                 best = math.dist(previous, goal) if previous else -1
                 for longitudinal in offsets:
                     lateral = (distance + longitudinal) * math.tan(angle) * self.steer_sign
                     if not covered:
                         lateral = max(-32, min(32, lateral))
-                    for factor in (1, -.65, .35, -.15, .08, 0):
+                    for factor in factors:
                         candidate = self._clamp((
                             goal[0] + ux * longitudinal - uy * lateral * factor,
                             goal[1] + uy * longitudinal + ux * lateral * factor), size)
@@ -659,7 +664,20 @@ class AutopilotPlanner:
                 if self.rng.random() < .55:
                     self.steer_sign *= -1
                 lateral = self.rng.uniform(90, 140) * self.steer_sign
-            elif reason in ('chest', 'attack_range'):
+            elif reason == 'attack_range':
+                # Only bend intermediate legs. Keep the final firing position,
+                # obstacle clearance and any pickups on the original course.
+                margin = min(CHEST_PICKUP_RADIUS / 3, (distance - step) * .04)
+                if margin >= 1:
+                    side = self.rng.uniform(.5, 1.) * margin * self.steer_sign
+                    trial = self._clamp((base[0] - uy * side, base[1] + ux * side), size)
+                    if (not self.passage.blocked(pos, trial)
+                            and not self.passage.blocked(trial, goal)
+                            and all(self._segment_distance(p, pos, goal) > CHEST_PICKUP_RADIUS
+                                    or self._segment_distance(p, pos, trial) <= CHEST_PICKUP_RADIUS
+                                    or self._segment_distance(p, trial, goal) <= CHEST_PICKUP_RADIUS
+                                    for p in pickups)):
+                        base = trial
                 lateral = 0.0
             else:
                 if self.rng.random() < .72:
@@ -1096,12 +1114,20 @@ class AutopilotPlanner:
         return (best[2], 'search', best[1]) if best else None
 
     def _movement(self, world, pos, now, working_radius,
-                  combat_active=False, alive_count=0):
+                  combat_active=False, alive_count=0, focus_pos=None, intercept=None):
         size = world.map_size
         center = (size[0] / 2, size[1] / 2)
         rows = []
         for uid, (x, y, _seen) in world.chests.items():
             chest = (x, y)
+            # Rank compatible pickups first. A large cluster on the wrong
+            # side must not hide a small pickup on the way to the last ship.
+            if intercept is not None:
+                if self._segment_distance(chest, pos, intercept) > CHEST_PICKUP_RADIUS:
+                    continue
+            elif (focus_pos is not None and
+                  math.dist(focus_pos, chest) > self.attack_range - CHEST_PICKUP_RADIUS):
+                continue
             if (self.deferred_chests.get(uid, 0.) > now or
                     self.passage.blocked(pos, chest)):
                 continue
@@ -1197,6 +1223,44 @@ class AutopilotPlanner:
                 (center[0] + math.cos(angle) * radius,
                  center[1] + math.sin(angle) * radius), size)
         return self.patrol_goal, 'patrol', None
+
+    def _finish_course(self, world, pos, npc, turn_at, movement, approach, committed):
+        """Only take incidental loot when closing on the last one or two ships."""
+        if movement and movement[1] == 'bypass':
+            return movement
+        row = world.chests.get(movement[2]) if movement and movement[1] == 'chest' else None
+        if approach:
+            if row:
+                # Finish crossing a disk already reachable on this turn.
+                if (committed and self.move_goal and
+                        math.dist(pos, row[:2]) <= CHEST_PICKUP_RADIUS +
+                        min(120., world.travel_speed * MOVE_PHASE_SECONDS) and
+                        self._segment_distance(row[:2], pos, self.move_goal) <= CHEST_PICKUP_RADIUS):
+                    return movement
+                if (self._segment_distance(row[:2], pos, approach[0]) <= CHEST_PICKUP_RADIUS
+                        and 0 < self._segment_progress(row[:2], pos, approach[0]) <= 1
+                        and self._segment_progress(movement[0], pos, approach[0]) > 0):
+                    # Trim a long overrun so the route cannot sail past the firing point.
+                    if self._segment_progress(movement[0], pos, approach[0]) > 1:
+                        return row[:2], 'chest', movement[2]
+                    return movement
+            return approach
+        # Already firing. Do not start a long outward pass, or keep one
+        # accepted before the other ships died. Check the overrun too.
+        target = npc.position(turn_at)
+        if movement and math.dist(movement[0], target) <= self.attack_range - CHEST_PICKUP_RADIUS:
+            return movement
+        if row and math.dist(row[:2], target) <= self.attack_range - CHEST_PICKUP_RADIUS:
+            return row[:2], 'chest', movement[2]
+        if (not world.move or not world.move[0] or
+                math.dist(world.move[0][-1], target) <= self.attack_range):
+            return None
+        distance = math.dist(pos, target)
+        if distance < 1:
+            return self._clamp(pos, world.map_size), 'attack_range', npc.uid
+        step = min(110., distance * .5)
+        point = tuple(a + (b-a)*step/distance for a, b in zip(pos, target))
+        return self._clamp(point, world.map_size), 'attack_range', npc.uid
 
     def _attack_approach(self, world, pos, uid, npc, now, center_limit=None):
         if (self.pending_move is not None and
@@ -1501,7 +1565,7 @@ class AutopilotPlanner:
         stalled = self.watch.update(alive, now)
         # A partial spawn can look like the tail of a wave. Limit only the
         # initial chase away from the centre, never shots or inward travel.
-        forming = (finish_now and
+        forming = (finish_now and world.wave < BONUS_FINAL_WAVE and
                    self.wave_peak_alive == len(alive) and
                    now - min(n.first_seen for n in alive.values()) < SPAWN_SPREAD_SECONDS)
         eligible = {}
@@ -1549,6 +1613,7 @@ class AutopilotPlanner:
                     'target_switch_ms')
             self.target = None
         approach = None
+        focus = None
         if rows:
             locked = next((row for row in rows if row[2] == self.target and
                            row[1] <= self.attack_range), None)
@@ -1561,8 +1626,11 @@ class AutopilotPlanner:
                 ready = npc.first_seen + self._seconds(
                     'target_acquire_ms')
                 self.target_ready[uid] = ready
+            reaction_ready = now >= max(ready, self.switch_ready_at)
+            if len(alive) <= 2 and reaction_ready:
+                focus = npc
             if distance <= self.attack_range:
-                if self.target != uid and now >= max(ready, self.switch_ready_at):
+                if self.target != uid and reaction_ready:
                     retry_delay = self._seconds('attack_retry_ms')
                     commands.append(AutopilotCommand(
                         'attack', ((1019, struct.pack('>I', uid)), (1023, b'')),
@@ -1577,8 +1645,12 @@ class AutopilotPlanner:
                         'attack', ((1023, b''),), 'attack_retry', uid,
                         retry_delay=retry_delay))
                     self.attack_retry_at = now + retry_delay
-            elif distance > self.attack_range and now >= ready:
+            elif reaction_ready or (not finish_now and now >= ready):
                 approach = self._attack_approach(world, pos, uid, npc, now)
+            if len(alive) <= 2 and not reaction_ready:
+                # Keep the existing course during the reaction delay. Starting
+                # another outward loot leg here would require reversing it.
+                return tuple(commands)
 
         if self._crossing_pickup(world, pos, now):
             return tuple(commands)
@@ -1597,7 +1669,8 @@ class AutopilotPlanner:
             same_destination = math.dist(
                 self.pending_move['goal'], approach[0]) <= 120
             if (pending_route != approach and not same_destination and
-                    pending_route[1] != 'chest'):
+                    (pending_route[1] != 'chest' or
+                     (focus and self._segment_progress(pending_route[0], pos, approach[0]) <= 0))):
                 self._remember_pending_move(now)
                 self.pending_move = None
                 self.move_goal = None
@@ -1612,7 +1685,7 @@ class AutopilotPlanner:
         # Advance only movement geometry. Combat uses the current position.
         turn_at = self._turn_at(world, now)
         pos = world.position(turn_at) or pos
-        if approach is not None and turn_at > now:
+        if (approach is not None or focus) and turn_at > now:
             approach = self._attack_approach(world, pos, uid, npc, turn_at)
             urgent_finish = finish_now and approach is not None
         accepted_route = (self._accepted_route_active(world, pos, turn_at) and
@@ -1638,9 +1711,14 @@ class AutopilotPlanner:
         else:
             loot_movement = self._movement(
                 world, pos, now, working_radius,
-                combat_active=combat_active, alive_count=len(alive))
+                combat_active=combat_active, alive_count=len(alive),
+                focus_pos=focus.position(turn_at) if focus else None,
+                intercept=approach[0] if focus and approach else None)
         movement = loot_movement
-        if (approach is not None and
+        if focus:
+            movement = self._finish_course(world, pos, focus, turn_at, movement,
+                                           approach, accepted_route)
+        elif (approach is not None and
                 not (accepted_route and self.move_reason == 'bypass') and
                 not (loot_movement and loot_movement[1] == 'chest' and
                      self.passage.blocked(pos, approach[0]))):
@@ -1669,7 +1747,7 @@ class AutopilotPlanner:
         if movement is None:
             return tuple(commands)
         goal, reason, target = movement
-        if accepted_route and reason == 'chest':
+        if accepted_route and reason == 'chest' and not focus:
             goal = self._refresh_pickups(world, pos, goal, target)
             movement = (goal, reason, target)
         if self.passage.blocked(pos, goal):
@@ -1699,6 +1777,14 @@ class AutopilotPlanner:
         if reason == 'bypass' or self.passage.blocked(pos, command_goal):
             command_goal = goal
         command_goal = self._water_marker(world, pos, command_goal, reason, target)
+        if (focus and approach is None and reason not in ('attack_range', 'bypass')
+                and math.dist(command_goal, focus.position(turn_at)) > self.attack_range):
+            # A varied marker can overrun a safe route. Use the original
+            # endpoint only if it remains navigable and in range.
+            if (math.dist(goal, focus.position(turn_at)) > self.attack_range
+                    or world.chart.risky(goal) or self.passage.blocked(pos, goal)):
+                return tuple(commands)
+            command_goal = goal
         # A stop after an ACK can leave the same marker cached forever.
         interrupted = world.move is None and math.dist(pos, command_goal) > 36
         if (command_goal != self.move_goal or reason != self.move_reason or
