@@ -6,7 +6,7 @@ contracts so one feature can be changed without destabilizing another.
 
 ## Local implementation status
 
-The release baseline for `2027.01.02.50` is `2027.01.02.49`.
+The release baseline for `2027.01.02.51` is `2027.01.02.50`.
 Version `.31` was never published. A candidate is not a release until
 the frozen EXE, updater compatibility, commit-pinned manifest and deployed
 VPS service have all been verified.
@@ -91,8 +91,12 @@ Implemented in the current source:
   session, revision and pending intent distinct from the last observed state.
   Reconcile ambiguous results only against fresh, matching observations.
 
-- Explicit autopilot settings survive normalization, saving and restart. Only
-  missing values and explicit resets select defaults.
+- The VPS owns Snowy Ballad timings and route parameters. Change the
+  deployed defaults in autopilot_settings.py. relay_state.server_ballad_policy
+  accepts only enabled and mode from a desktop. The same policy applies
+  on reconnect and initial status, including for legacy profile snapshots.
+  The desktop adopts the policy in memory on matching status and ACKs.
+  Retain legacy disk preferences for rollback without applying them.
 - Active edits publish on the next UI turn. A lost control response can be
   reconciled using a fresh status for the same session and feature revision.
   Recovery must never enable a completed or released action.
@@ -166,7 +170,7 @@ presented as completed implementation.
   snapshots. `fast_ui.py` owns the canvas, focus, input and navigation.
 - `ui_layout.py` owns pixel geometry. `ui_widgets.py` owns common controls.
   `ui_shell.py` draws the frame, primary settings and journal.
-  `ui_group_views.py`, `ui_arena_views.py`, `ui_snowy_views.py` and
+  `ui_group_views.py`, `ui_arena_views.py` and
   `ui_feature_views.py` draw pages.
   `ui_modules.py` records their import order for the compatibility host.
 - `ui_preferences.py` captures the fields owned by the UI. `settings_sync.py`

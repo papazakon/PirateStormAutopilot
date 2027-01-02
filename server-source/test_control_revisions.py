@@ -138,7 +138,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.relay.profile_for(42)['groups'][0]['name'], 'next')
         self.session.automation.configure.assert_awaited_once()
 
-    async def test_autopilot_settings_are_live_revisioned_and_persistent(self):
+    async def test_autopilot_switches_are_revisioned_and_policy_is_server_owned(self):
         value = {'enabled': True, 'mode': 'bonus_fast',
                  'target_switch_ms': [0, 0]}
         first = await self.post('/v1/autopilot/config', revision=4,
@@ -147,7 +147,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first['revision'], 4)
         self.assertEqual(first['session'], self.session.id)
         self.assertTrue(effective['enabled'])
-        self.assertEqual(effective['target_switch_ms'], [0, 0])
+        self.assertEqual(effective['target_switch_ms'], [500, 700])
         self.session.automation.set_autopilot.assert_called_once_with(effective)
         duplicate = await self.post('/v1/autopilot/config', revision=4,
                                     settings={'enabled': False})
@@ -160,19 +160,20 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         status = (await self.status())['automation']
         self.assertEqual(status['autopilot_revision'], 0)
         self.assertFalse(status['autopilot']['enabled'])
-        self.assertEqual(status['autopilot']['target_switch_ms'], [0, 0])
+        self.assertEqual(status['autopilot']['target_switch_ms'], [500, 700])
 
-    async def test_user_timings_and_chance_survive_live_update_and_restart(self):
+    async def test_legacy_timings_cannot_replace_server_defaults_even_after_restart(self):
+        from autopilot_settings import DEFAULT_AUTOPILOT_SETTINGS
         config = dict(enabled=True, mode='bonus_fast', target_acquire_ms=[600, 1000],
                       target_switch_ms=[600, 1000], idle_chance_percent=10)
-        reply = await self.post('/v1/autopilot/config', revision=1, settings=config)
-        applied = reply['automation']['autopilot']
-        self.session.automation.set_autopilot.assert_called_once_with(applied)
+        with patch.dict(DEFAULT_AUTOPILOT_SETTINGS, reentry_delay_ms=[8100, 8400]):
+            reply = await self.post('/v1/autopilot/config', revision=1, settings=config)
+            applied = reply['automation']['autopilot']
+            self.session.automation.set_autopilot.assert_called_once_with(applied)
+            self.assertEqual(applied, dict(DEFAULT_AUTOPILOT_SETTINGS, enabled=True, mode='bonus_fast'))
         self.restart()
         restored = (await self.status())['automation']['autopilot']
-        for key, value in config.items():
-            self.assertEqual(applied[key], value)
-            self.assertEqual(restored[key], False if key == 'enabled' else value)
+        self.assertEqual(restored, dict(DEFAULT_AUTOPILOT_SETTINGS, enabled=False, mode='bonus_fast'))
 
     async def test_new_computer_never_inherits_autopilot_or_revision(self):
         path = '/v1/autopilot/config'
@@ -190,7 +191,7 @@ class RevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.status())['automation']['autopilot_enabled'])
         result = await self.post(path, revision=1, settings=dict(enabled=False,idle_chance_percent=8))
         self.assertFalse(result['automation']['autopilot_enabled'])
-        self.assertEqual(result['automation']['autopilot_settings']['idle_chance_percent'],8)
+        self.assertEqual(result['automation']['autopilot_settings']['idle_chance_percent'],5)
         for previous in ('fixture', None):
             data=dict(uid=42,revision=1000,settings=dict(enabled=True))
             if previous:

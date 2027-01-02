@@ -12,13 +12,25 @@ from pathlib import Path
 
 try:
     from .profile_store import ProfileStore, new_profile
+    from .server_autopilot import validate_autopilot_config
     from .server_runtime import canonical_groups, timings
 except ImportError:
     from profile_store import ProfileStore, new_profile
+    from server_autopilot import validate_autopilot_config
     from server_runtime import canonical_groups, timings
 
 
 LOG = logging.getLogger('ps-game-relay')
+
+
+def server_ballad_policy(request):
+    """Only enable and mode belong to the desktop, even for legacy snapshots."""
+    if not isinstance(request, dict):
+        raise ValueError('invalid autopilot control')
+    return validate_autopilot_config({
+        'mode': request.get('mode', 'bonus_fast'),
+        'enabled': request.get('enabled', False),
+    })
 
 
 class SettingsUnavailable(OSError):
@@ -165,13 +177,13 @@ class RelayState:
 
     @staticmethod
     def runtime_profile(session, profile):
-        """Keep timings as preferences. An enable belongs to one live connection."""
+        """Use server defaults on each connection. Never inherit enable state."""
         override = vars(session).get('autopilot_override')
         if override is not None and override[0] == session.uid:
             _, revision, settings = override
         else:
             revision = 0
-            settings = dict(profile.get('autopilot', {}), enabled=False)
+            settings = server_ballad_policy({'mode': profile.get('autopilot', {}).get('mode', 'bonus_fast')})
         return dict(profile, autopilot=settings, autopilot_revision=revision)
 
     @staticmethod

@@ -17,15 +17,13 @@ from urllib.parse import urlsplit
 try:
     from . import control_http
     from .server_events import restore_game_health
-    from .relay_state import SettingsUnavailable
+    from .relay_state import SettingsUnavailable, server_ballad_policy
     from .server_runtime import canonical_groups, timings
-    from .server_autopilot import validate_autopilot_config
 except ImportError:
     import control_http
     from server_events import restore_game_health
-    from relay_state import SettingsUnavailable
+    from relay_state import SettingsUnavailable, server_ballad_policy
     from server_runtime import canonical_groups, timings
-    from server_autopilot import validate_autopilot_config
 
 
 LOG = logging.getLogger('ps-game-relay')
@@ -415,7 +413,7 @@ class RelayControl:
             revision = int(data['revision'])
             if revision <= 0:
                 raise ValueError('invalid revision')
-            settings = validate_autopilot_config(data['settings'])
+            settings = server_ballad_policy(data['settings'])
             async with self.profile_lock(uid):
                 session = self.find_uid(uid)
                 profile = self.runtime_profile(session, self.profile_for(uid))
