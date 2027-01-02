@@ -30,6 +30,9 @@ else:
 LOOT_GRAPHICS = frozenset((1, 4, 5, 6, 11, 12, 13, 14, 15, 30))
 BONUS_ATTACK_RANGE = 720
 BONUS_FINAL_WAVE = 9
+# Observed Ballad wave sizes. A hint for choosing loot while ships close,
+# never evidence of a kill, a wave change or a completed map.
+BALLAD_WAVE_SIZES = (21, 17, 16, 16, 16, 16, 12, 15, 2)
 MOVE_RESPONSE_TIMEOUT = 0.43
 MANUAL_MOVE_QUIET = 2.5
 SUPERSEDED_MOVE_GRACE = 3.0
@@ -194,6 +197,9 @@ class AutopilotWorld:
         self.move_phase_samples = deque(maxlen=80)
         self.travel_speed = 381.
         self.npcs = {}
+        self.wave_seen = set()
+        self.wave_kills = set()
+        self.last_kill_at = None
         self.last_hidden = None
         self.last_near_removal = None
         self.chests = {}
@@ -217,6 +223,7 @@ class AutopilotWorld:
         self.move_phase_samples.clear()
         self.travel_speed = 381.
         self.npcs.clear()
+        self._reset_wave_progress()
         self.last_hidden = None
         self.last_near_removal = None
         self.chests.clear()
@@ -239,10 +246,16 @@ class AutopilotWorld:
             self.reset(map_id, size, next_wave)
             return True
         if self.wave != next_wave:
+            self._reset_wave_progress()
             self.last_hidden = None
             self.last_near_removal = None
         self.wave = next_wave
         return False
+
+    def _reset_wave_progress(self):
+        self.wave_seen.clear()
+        self.wave_kills.clear()
+        self.last_kill_at = None
 
     def briefly_hidden(self, uid, now):
         hidden = self.last_hidden
@@ -281,6 +294,8 @@ class AutopilotWorld:
                     self.chart.water(self.position_value)
                 self.move = None
             elif row['kind'] in (0, 1) and not row['human']:
+                if self.map_id == 13:
+                    self.wave_seen.add(uid)
                 self.last_hidden = None
                 self.npcs[uid] = Npc(
                     uid, row['hp'], row['maximum'], row['x'], row['y'],
@@ -320,6 +335,11 @@ class AutopilotWorld:
             if kind == 1014 and removed and removed.hp > 0 and not self.npcs:
                 self.last_hidden = (uid, self.wave, now + VISIBILITY_GRACE)
             elif kind == 1031:
+                # HP may already be zero and the NPC removed. A visibility
+                # loss alone or a duplicate destruction must not count.
+                if uid in self.wave_seen and uid not in self.wave_kills:
+                    self.wave_kills.add(uid)
+                    self.last_kill_at = now
                 self._hidden_kill(uid, 0)
             return True
         if kind == 1153 and len(data) >= 8:
@@ -559,7 +579,8 @@ class AutopilotPlanner:
         """Return a smooth centre preference, never an inside/outside rule."""
         maturity, cleared = ballad_progress(
             world.wave, alive_count, self.wave_peak_alive, BONUS_FINAL_WAVE)
-        return (1.1 - 1.04 * maturity ** 2) * (1 - .5 * cleared)
+        weight = (1.1 - 1.04 * maturity ** 2) * (1 - .5 * cleared)
+        return weight * (1 - .24 * (1 - maturity))
 
     def _fast_chest_margin(self, world, pos, point, neighbours, alive_count):
         """Price the outward trip, return and extra travel for incoming NPCs."""
@@ -855,7 +876,9 @@ class AutopilotPlanner:
             first = min(cluster, key=lambda row: math.dist(pos, row[2]))[2]
             yield_units = sum(1 / (1 + (math.dist(first, row[2]) /
                                      CHEST_CLUSTER_LINK) ** 2) for row in cluster)
-            cost = (nearest + 115) / (1 + .68 * (yield_units - 1))
+            # Price the first leg separately from the discounted neighbours.
+            # A distant chain should not routinely displace a nearby pickup.
+            cost = (nearest + 70) / (1 + .40 * (yield_units - 1))
             cost += .44 * center_weight * center_distance * (
                 .65 + center_distance / max(1, min(center)))
             if exploration:
@@ -869,7 +892,8 @@ class AutopilotPlanner:
                     dot = ((vector[0] / length) * self.loot_heading[0] +
                            (vector[1] / length) * self.loot_heading[1])
                     if dot < -.25:
-                        cost += 220 if count == 1 else 95
+                        # A full reversal costs more than a lateral turn.
+                        cost += (310 if count == 1 else 180) * (-dot)
             key = (cost, -count, nearest)
             if best is None or key < best[0]:
                 best = (key, cluster)
@@ -1202,7 +1226,7 @@ class AutopilotPlanner:
                 cost = distance + .28 * weight * math.dist(center, point)
                 if self.loot_heading and distance > CHEST_PICKUP_RADIUS:
                     dot = sum((p - x) * h for p, x, h in zip(point, pos, self.loot_heading))
-                    cost += 130 * max(0., -dot / distance)
+                    cost += 200 * max(0., -dot / distance)
                 useful.append((cost, uid, point))
             if useful:
                 selected = self._select_chest_cluster(
@@ -1630,7 +1654,18 @@ class AutopilotPlanner:
         working_radius = self._working_radius(world, len(alive))
         maturity, cleared = ballad_progress(
             world.wave, len(alive), self.wave_peak_alive, BONUS_FINAL_WAVE)
-        finish_now = 0 < len(alive) <= 3
+        # A few visible ships often represent only the leading edge of a
+        # wave. Use the estimate only while actual kills keep arriving.
+        expected = (BALLAD_WAVE_SIZES[world.wave - 1]
+                    if 1 <= world.wave <= len(BALLAD_WAVE_SIZES) else 0)
+        remaining = expected - len(world.wave_kills)
+        quiet = now - world.last_kill_at if world.last_kill_at is not None else None
+        pickup_window = (0 < len(alive) <= 3 and remaining > 3
+                         and quiet is not None and 0 <= quiet < 3.
+                         and self.move_reason == 'chest'
+                         and self.move_target in world.chests
+                         and self._accepted_route_active(world, pos, now))
+        finish_now = 0 < len(alive) <= 3 and not pickup_window
         stalled = self.watch.update(alive, now)
         # A partial spawn can look like the tail of a wave. Limit only the
         # initial chase away from the centre, never shots or inward travel.
@@ -1648,9 +1683,17 @@ class AutopilotPlanner:
             in_range = gap <= self.attack_range
             if in_range:
                 self.in_range_since.setdefault(uid, now)
+            if (pickup_window and uid != self.target and npc.move
+                    and in_range and gap > self.attack_range * .66
+                    and now - self.in_range_since[uid] < .8):
+                future = now + .5
+                predicted = npc.position(future)
+                if (math.dist(pos, predicted) < gap and
+                        math.dist(world.position(future), predicted) < gap - 24):
+                    continue
             # One small inward margin per approaching ship. This overlaps
             # acquisition and the center wait, never extending the shot range.
-            if (in_range and not finish_now and uid != self.target and npc.move
+            if (in_range and len(alive) > 3 and uid != self.target and npc.move
                     and gap > self.attack_range - 20
                     and now - self.in_range_since[uid] < MOVE_PHASE_SECONDS
                     and math.dist(pos, npc.position(now + MOVE_PHASE_SECONDS)) < gap):
@@ -1658,7 +1701,7 @@ class AutopilotPlanner:
                     self.range_margin[uid] = self.rng.uniform(2., 20.)
                 if gap > self.attack_range - self.range_margin[uid]:
                     continue
-            if (in_range and uid != self.target and not finish_now and npc.move and
+            if (in_range and uid != self.target and len(alive) > 3 and npc.move and
                     now - self.in_range_since[uid] < 1.65 * (1 - maturity) * (1 - cleared) and
                     math.dist(center, npc_position) > working_radius and
                     math.dist(center, npc.position(now + .5)) + 15 <
@@ -1707,7 +1750,7 @@ class AutopilotPlanner:
                     'target_acquire_ms')
                 self.target_ready[uid] = ready
             reaction_ready = now >= max(ready, self.switch_ready_at)
-            if len(alive) <= 2 and reaction_ready:
+            if finish_now and len(alive) <= 2 and reaction_ready:
                 focus = npc
             if distance <= self.attack_range:
                 if self.target != uid and reaction_ready:
@@ -1727,7 +1770,7 @@ class AutopilotPlanner:
                     self.attack_retry_at = now + retry_delay
             elif reaction_ready or (not finish_now and now >= ready):
                 approach = self._attack_approach(world, pos, uid, npc, now)
-            if len(alive) <= 2 and not reaction_ready:
+            if finish_now and len(alive) <= 2 and not reaction_ready:
                 # Keep the existing course during the reaction delay. Starting
                 # another outward loot leg here would require reversing it.
                 return tuple(commands)

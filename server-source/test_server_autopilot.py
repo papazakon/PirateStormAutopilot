@@ -75,6 +75,34 @@ class ConfigTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
+    def test_wave_progress_requires_distinct_confirmed_npcs(self):
+        world = AutopilotWorld(5)
+        world.sync_map(13, (4800, 4800), 1)
+        world.apply(1012, object_body(7), 0.)
+        world.apply(1012, object_body(8, human=True), 0.)
+        world.apply(1014, struct.pack('>I', 7), .1)
+        for uid in (5, 8, 99):
+            world.apply(1031, struct.pack('>I', uid), .2)
+        self.assertIsNone(world.last_kill_at)
+        world.apply(1012, object_body(7), .3)
+        world.apply(1153, struct.pack('>II', 7, 0), .4)
+        self.assertNotIn(7, world.npcs)
+        world.apply(1031, struct.pack('>I', 7), .5)
+        world.sync_map(13, (4800, 4800), 1)
+        world.apply(1031, struct.pack('>I', 7), 2.)
+        self.assertEqual(world.wave_kills, {7})
+        self.assertEqual(world.last_kill_at, .5)
+        world.sync_map(13, (4800, 4800), 2)
+        world.apply(1031, struct.pack('>I', 7), 3.)
+        self.assertFalse(world.wave_kills)
+        self.assertIsNone(world.last_kill_at)
+        world.apply(1012, object_body(10), 4.)
+        world.apply(1031, struct.pack('>I', 10), 5.)
+        world.sync_map(13, (4800, 4800), 1)
+        self.assertFalse(world.wave_seen)
+        self.assertFalse(world.wave_kills)
+        self.assertIsNone(world.last_kill_at)
+
     def test_nested_random_reward_does_not_hide_ballad_completion(self):
         from server_events import incoming_records
         # Fixed reward list, one random reward (message + price), initial
@@ -154,6 +182,69 @@ class PlannerTests(unittest.TestCase):
         world.npcs[7] = __import__('server_autopilot').Npc(
             7, 1000, 1000, 2450, 2400, False, 0.0)
         return world
+
+    def moving_to_loot(self, kills=1, destination=2400, duration=2800):
+        world = self.world()
+        world.npcs.clear()
+        world.chests[100] = (3000, 2400, 0.)
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        move, = planner.decide(world, 0.)
+        self.assertEqual(move.reason, 'chest')
+        planner.mark_dispatched(move, 0.)
+        confirm_move(world, move, .04, duration)
+        for uid in range(90, 90 + kills):
+            world.apply(1012, object_body(uid), .09)
+            world.apply(1031, struct.pack('>I', uid), .1)
+        world.apply(1012, object_body(9, x=3100), .1)
+        if destination is not None:
+            path = [(3100, 2400), (destination, 2400)]
+            world.apply(1015, move_body(9, path, 3000), .1)
+        return planner, world
+
+    def test_one_visible_inbound_ship_is_not_always_the_last(self):
+        planner, world = self.moving_to_loot()
+        self.assertFalse(planner.decide(world, .15))
+        commands = planner.decide(world, .78)
+        self.assertTrue(any(c.kind == 'attack' and c.target == 9 for c in commands))
+        self.assertFalse(any(c.reason == 'attack_range' for c in commands))
+
+    def test_no_extra_hold_for_tail_static_or_receding_ship_or_lost_loot(self):
+        for args in ({'kills': 18}, {'kills': 0}, {'destination': None},
+                     {'destination': 3300}, {}):
+            with self.subTest(args=args):
+                planner, world = self.moving_to_loot(**args)
+                if not args:
+                    world.chests.clear()
+                self.assertTrue(any(c.kind == 'attack' for c in planner.decide(world, .15)))
+
+    def test_inbound_hold_is_bounded_even_while_following_a_slow_route(self):
+        planner, world = self.moving_to_loot(destination=2900, duration=13000)
+        self.assertFalse(planner.decide(world, .15))
+        self.assertTrue(any(c.kind == 'attack' for c in planner.decide(world, .96)))
+
+    def test_short_pickup_beats_a_distant_group_but_density_breaks_a_tie(self):
+        pos = (2400, 2400)
+        planner = AutopilotPlanner(settings(), random.Random(3))
+        group = [(0., i, (x, y)) for i, (x, y) in enumerate(
+            [(1880, 2400), (1830, 2380), (1880, 2470), (1790, 2420)])]
+        for distance, take_single in [(170, True), (520, False)]:
+            rows = group + [(0., 10, (2400 + distance, 2400))]
+            selected = planner._select_chest_cluster(pos, rows, pos, center_weight=0.)
+            self.assertEqual(len(selected), 1 if take_single else len(group))
+
+    def test_prefer_side_pickup_to_doubling_back_at_similar_cost(self):
+        pos = (2400, 2400)
+        planner = AutopilotPlanner(settings(), random.Random(1))
+        planner.loot_heading = (1., 0.)
+        rows = [(0., 1, (1900, 2400)), (0., 2, (2200, 2900))]
+        self.assertEqual(planner._select_chest_cluster(pos, rows, pos), [rows[1]])
+        self.assertEqual(planner._select_chest_cluster(pos, rows[:1], pos), [rows[0]])
+
+    def test_lost_wave_progress_cannot_postpone_an_attack_indefinitely(self):
+        planner, world = self.moving_to_loot(duration=13000)
+        world.apply(1012, object_body(9, x=3300), 3.2)
+        world.apply(1015, move_body(9, [(3300, 2400), (2700, 2400)], 3000), 3.2)
+        self.assertTrue(any(c.kind == 'attack' for c in planner.decide(world, 3.25)))
 
     def test_learned_overruns_keep_pickup_and_variation(self):
         for origin, target, failed in (((1228, 3588), (1326, 3741), (1450, 3930)),
